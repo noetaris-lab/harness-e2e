@@ -46,6 +46,27 @@ function makeAgent(mockClaude: MockClaude, store: InMemorySessionStore) {
 }
 
 // -----------------------------------------------------------------------
+// makeInterruptAgent — single-step agent that pauses on an interrupt,
+// then completes on resume. Used to exercise interrupt/resume under otel.
+// -----------------------------------------------------------------------
+
+function makeInterruptAgent(mockClaude: MockClaude, store: InMemorySessionStore) {
+  const h = createHarness<OtelCtx>()({ name: field<string | null>({ default: () => null }) })
+    .provide('llm', required())
+    .store({ session: store })
+    .loop((loop) => {
+      loop.start().step('ask', {
+        run: async (_state, ctx) => {
+          const answer = await ctx.interrupt({ prompt: 'What is your name?' }, 'name-prompt')
+          return { name: answer as string } // as: ctx.interrupt() returns unknown; runtime value is the resume argument
+        },
+        route: () => 'done',
+      }).on('done').end()
+    })
+  return createAgent('e2e-otel-interrupt-agent', h, { llm: mockClaude })
+}
+
+// -----------------------------------------------------------------------
 // OTelScenario
 // -----------------------------------------------------------------------
 
@@ -299,6 +320,54 @@ describe('OTelScenario', () => {
       expect(mockObserver.calls.onEvent.length).toBeGreaterThanOrEqual(1)
       const llmResponseCall = mockObserver.calls.onEvent.find(c => c.name === 'llm.response')
       expect(llmResponseCall).toBeDefined()
+    })
+
+  })
+
+  // -----------------------------------------------------------------------
+  // Group 5b: Interrupt / resume under the otel observer
+  //
+  // Guards the root-span-leak and orphaned-step-span classes of bug: a run
+  // paused on an interrupt (and later resumed) must still end every span it
+  // opened. The otel and core suites each exercise one half of this in
+  // isolation — this scenario combines them.
+  // -----------------------------------------------------------------------
+
+  describe('Interrupt / resume under otel', () => {
+
+    it('interrupted run ends its root and step spans; no span is left unfinished', async () => {
+      // arrange
+      const agent = makeInterruptAgent(mockClaude, store)
+
+      // act — first run pauses on the interrupt
+      const result = await agent.run({ name: null }, { observer: otelObserver })
+
+      // assert — the run paused, and every span opened so far has been ended
+      expect(result.signal).toBe('$interrupt')
+      const spans = exporter.getFinishedSpans()
+      const rootSpans = spans.filter(s => s.name.startsWith('invoke_agent'))
+      const stepSpans = spans.filter(s => s.name.startsWith('harness.step'))
+      expect(rootSpans).toHaveLength(1)
+      expect(stepSpans.some(s => s.name === 'harness.step ask')).toBe(true)
+    })
+
+    it('resuming the interrupted run reuses the same observer and opens a fresh, properly-ended root span', async () => {
+      // arrange
+      mockClaude.enqueue({ text: 'ok', toolCalls: [], stopReason: 'end' })
+      const agent = makeInterruptAgent(mockClaude, store)
+      const turn1 = agent.run({ name: null }, { observer: otelObserver })
+      await turn1
+      const sessionId = turn1.sessionId
+
+      // act — resume with the SAME observer instance (the double-onRunStart shape)
+      const resumed = await agent.resume('Alice', sessionId, 'name-prompt', { observer: otelObserver })
+
+      // assert — resume completed and produced a second, independently-ended root span
+      expect(resumed.signal).toBe('done')
+      const rootSpans = exporter.getFinishedSpans().filter(s => s.name.startsWith('invoke_agent'))
+      expect(rootSpans).toHaveLength(2)
+      // every root span is finished (endTime populated) — none leaked across the pause
+      expect(rootSpans.every(s => s.endTime[0] > 0)).toBe(true)
     })
 
   })
