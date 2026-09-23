@@ -17,6 +17,7 @@
       "esbuild"
     ]
   },
+  "dependencies": {},
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@noetaris/harness": "link:../core",
