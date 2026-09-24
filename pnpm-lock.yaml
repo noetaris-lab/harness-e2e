@@ -14,9 +14,21 @@ importers:
       '@noetaris/harness':
         specifier: link:../core
         version: link:../core
+      '@noetaris/harness-anthropic':
+        specifier: link:../anthropic
+        version: link:../anthropic
+      '@noetaris/harness-google':
+        specifier: link:../google
+        version: link:../google
       '@noetaris/harness-mcp':
         specifier: link:../mcp
         version: link:../mcp
+      '@noetaris/harness-ollama':
+        specifier: link:../ollama
+        version: link:../ollama
+      '@noetaris/harness-openai':
+        specifier: link:../openai
+        version: link:../openai
       '@noetaris/harness-otel':
         specifier: link:../otel
         version: link:../otel

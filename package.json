@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:live": "vitest run --config vitest.live.config.ts",
     "test:watch": "vitest"
   },
   "pnpm": {
@@ -21,7 +22,11 @@
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@noetaris/harness": "link:../core",
+    "@noetaris/harness-anthropic": "link:../anthropic",
+    "@noetaris/harness-google": "link:../google",
     "@noetaris/harness-mcp": "link:../mcp",
+    "@noetaris/harness-ollama": "link:../ollama",
+    "@noetaris/harness-openai": "link:../openai",
     "@noetaris/harness-otel": "link:../otel",
     "@noetaris/harness-store": "link:../store",
     "@noetaris/harness-testing": "link:../testing",
