@@ -270,7 +270,7 @@ describe('OTelScenario', () => {
       exporter.reset()
       mockClaude.enqueue({ text: 'ok', toolCalls: [], stopReason: 'end' })
       mockObserver = new MockObserver()
-      composedObserver = composeObservers(otelObserver, mockObserver)
+      composedObserver = composeObservers([otelObserver, mockObserver])
     })
 
     it('onRunStart fires exactly once during a complete run', async () => {

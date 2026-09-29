@@ -94,16 +94,14 @@ describe('MockClaude', () => {
       const claude = new MockClaude(response)
       const observer = new MockObserver()
       const stepCtx: StepContext = { sessionId: 's1', agentId: 'a1', stepName: 'step1' }
-      claude.bindObserver(observer)
-      claude.setStepContext(stepCtx)
 
       // act
-      await claude.invoke([])
+      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx } })
 
       // assert
       expect(observer.calls.onEvent).toHaveLength(1)
       expect(observer.calls.onEvent[0]?.name).toBe('llm.response')
-      expect(observer.calls.onEvent[0]?.payload).toEqual({
+      expect(observer.calls.onEvent[0]?.payload).toMatchObject({
         tokens: { input: 0, output: 0 },
         modelId: 'mock',
         providerName: 'mock',
@@ -117,11 +115,9 @@ describe('MockClaude', () => {
       const claude = new MockClaude(response)
       const observer = new MockObserver()
       const stepCtx: StepContext = { sessionId: 'ctx-session', agentId: 'ctx-agent', stepName: 'step1' }
-      claude.bindObserver(observer)
-      claude.setStepContext(stepCtx)
 
       // act
-      await claude.invoke([])
+      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx } })
 
       // assert
       expect(observer.calls.onEvent[0]?.ctx).toBe(stepCtx)

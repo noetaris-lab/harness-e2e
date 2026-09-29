@@ -1,4 +1,5 @@
-import type { Observer, StepContext } from '@noetaris/harness'
+import { randomUUID } from 'node:crypto'
+import type { TelemetryContext } from '@noetaris/harness'
 
 // LLM and LLMResponse shapes — re-declared structurally to avoid importing @noetaris/harness-types
 // (not linked in e2e; structural typing in TypeScript makes the implements clause unnecessary)
@@ -28,14 +29,10 @@ export class MockClaudeEmptyQueueError extends Error {
 export class MockClaude {
   lastMessages: Message[]
   private queue: LLMResponse[]
-  private observer: Observer | null
-  private stepCtx: StepContext | null
 
   constructor(responses?: LLMResponse | LLMResponse[]) {
     this.lastMessages = []
     this.queue = []
-    this.observer = null
-    this.stepCtx = null
 
     if (responses !== undefined) {
       this.enqueue(responses)
@@ -50,15 +47,11 @@ export class MockClaude {
     }
   }
 
-  bindObserver(observer: Observer): void {
-    this.observer = observer
+  withTelemetry(tc: TelemetryContext): { invoke: MockClaude['invoke'] } {
+    return { invoke: (messages, options) => this.invoke(messages, { ...options, telemetry: tc }) }
   }
 
-  setStepContext(ctx: StepContext): void {
-    this.stepCtx = ctx
-  }
-
-  async invoke(messages: Message[], _options?: { tools?: Tool[] }): Promise<LLMResponse> {
+  async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
     if (this.queue.length === 0) {
       throw new MockClaudeEmptyQueueError()
     }
@@ -68,17 +61,14 @@ export class MockClaude {
     // Sticky-last: dequeue only when more than one response remains
     const response = this.queue.length > 1 ? this.queue.shift()! : this.queue[0]!
 
-    if (this.observer !== null) {
-      if (this.stepCtx === null) {
-        throw new Error('MockClaude: observer is set but setStepContext() was never called')
-      }
-      this.observer.onEvent?.(this.stepCtx, 'llm.response', {
-        tokens: { input: 0, output: 0 },
-        modelId: 'mock',
-        providerName: 'mock',
-        stopReason: response.stopReason,
-      })
-    }
+    const tc = options?.telemetry
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.response', {
+      tokens: { input: 0, output: 0 },
+      modelId: 'mock',
+      providerName: 'mock',
+      stopReason: response.stopReason,
+      callId: randomUUID(),
+    })
 
     return response
   }
