@@ -390,4 +390,145 @@ describe('OTelScenario', () => {
 
   })
 
+  // -----------------------------------------------------------------------
+  // Group 7: Fork pauses and failures under otel
+  //
+  // A fork node's own step span must be ended and exported whether the fork
+  // completes, pauses (interrupt or stop) or fails — otherwise its branch spans
+  // point at a parent the backend never receives.
+  // -----------------------------------------------------------------------
+
+  describe('Fork pauses and failures under otel', () => {
+
+    // A promise plus its resolver, so one branch can wait until its sibling has entered its step.
+    function gate(): { reached: Promise<void>; open: () => void } {
+      let open!: () => void
+      const reached = new Promise<void>((resolve) => { open = resolve })
+      return { reached, open }
+    }
+
+    // any: an untyped test loop — the fork branches write ad-hoc keys
+    function makeForkAgent(credit: (b: any) => void, fraud: (b: any) => void) {
+      const h = createHarness<Record<string, never>>()()
+        .store({ session: store })
+        .loop((l: any) => {
+          l.start()
+            .fork('review')
+            .branch('credit', credit)
+            .branch('fraud', fraud)
+            .step('decide', { run: async () => ({}), route: () => 'done' })
+            .on('done').end()
+        })
+      return createAgent('e2e-otel-fork-agent', h, {})
+    }
+
+    function forkSpans() {
+      const spans = exporter.getFinishedSpans()
+      const find = (name: string) => spans.find(s => s.name === name)
+      return {
+        root: find('invoke_agent e2e-otel-fork-agent'),
+        fork: find('harness.step review'),
+        credit: find('branch credit'),
+        fraud: find('branch fraud'),
+      }
+    }
+
+    function expectBranchesUnderFork(s: ReturnType<typeof forkSpans>): void {
+      expect(s.root).toBeDefined()
+      expect(s.fork).toBeDefined()
+      expect(s.fork!.parentSpanContext?.spanId).toBe(s.root!.spanContext().spanId)
+      expect(s.credit!.parentSpanContext?.spanId).toBe(s.fork!.spanContext().spanId)
+      expect(s.fraud!.parentSpanContext?.spanId).toBe(s.fork!.spanContext().spanId)
+    }
+
+    it('a fork paused on an interrupt exports its fork step span, and each branch span\'s parent is that exported span', async () => {
+      // arrange
+      const agent = makeForkAgent(
+        (b) => b.start().step('checkCredit', {
+          run: async (_s: unknown, ctx: any) => ({ creditScore: await ctx.interrupt('score?', 'credit-q') }), // any: untyped ctx
+          route: () => 'done',
+        }).on('done').end(),
+        (b) => b.start().step('checkFraud', { run: async () => ({ fraudFlag: false }), route: () => 'done' }).on('done').end(),
+      )
+
+      // act
+      const result = await agent.run({}, { sessionId: 'fork-interrupt', observer: otelObserver })
+
+      // assert
+      expect(result.signal).toBe('$interrupt')
+      const s = forkSpans()
+      expectBranchesUnderFork(s)
+      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('interrupt')
+    })
+
+    it('a fork stopped mid-flight exports its fork step span with outcome stopped', async () => {
+      // arrange
+      const fraudEntered = gate()
+      let handle!: ReturnType<ReturnType<typeof makeForkAgent>['run']>
+      const agent = makeForkAgent(
+        (b) => b.start()
+          .step('checkCredit', { run: async () => { await fraudEntered.reached; handle.stop(); return { creditScore: 1 } } }).next('scoreCredit')
+          .step('scoreCredit', { run: async () => ({}), route: () => 'done' }).on('done').end(),
+        (b) => b.start().step('checkFraud', {
+          run: async () => { fraudEntered.open(); return { fraudFlag: false } },
+          route: () => 'done',
+        }).on('done').end(),
+      )
+
+      // act
+      handle = agent.run({}, { sessionId: 'fork-stop', observer: otelObserver })
+      const result = await handle
+
+      // assert
+      expect(result.signal).toBeNull()
+      const s = forkSpans()
+      expectBranchesUnderFork(s)
+      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('stopped')
+    })
+
+    it('a failed fork exports its fork step span with ERROR status and outcome error', async () => {
+      // arrange
+      const agent = makeForkAgent(
+        (b) => b.start().step('checkCredit', { run: async () => { throw new Error('credit down') } }).next('scoreCredit')
+          .step('scoreCredit', { run: async () => ({}), route: () => 'done' }).on('done').end(),
+        (b) => b.start().step('checkFraud', { run: async () => ({ fraudFlag: false }), route: () => 'done' }).on('done').end(),
+      )
+
+      // act
+      const result = await agent.run({}, { sessionId: 'fork-fail', observer: otelObserver })
+
+      // assert
+      expect(result.signal).toBe('$error')
+      const s = forkSpans()
+      expectBranchesUnderFork(s)
+      expect(s.fork!.status.code).toBe(2) // SpanStatusCode.ERROR
+      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('error')
+    })
+
+    it('a route-only step exports its step span', async () => {
+      // arrange
+      const h = createHarness<Record<string, never>>()()
+        .store({ session: store })
+        .loop((l: any) => { // any: untyped test loop
+          l.start()
+            .step('decide', { route: () => 'go' }).on('go').to('work')
+            .step('work', { run: async () => ({}), route: () => 'done' }).on('done').end()
+        })
+      const agent = createAgent('e2e-otel-route-only-agent', h, {})
+
+      // act
+      const result = await agent.run({}, { sessionId: 'route-only', observer: otelObserver })
+
+      // assert
+      expect(result.signal).toBe('done')
+      const spans = exporter.getFinishedSpans()
+      const root = spans.find(s => s.name === 'invoke_agent e2e-otel-route-only-agent')
+      const decide = spans.find(s => s.name === 'harness.step decide')
+      expect(decide).toBeDefined()
+      expect(decide!.parentSpanContext?.spanId).toBe(root!.spanContext().spanId)
+      expect(decide!.attributes['gen_ai.step.outcome']).toBe('ok')
+    })
+
+  })
+
 })
