@@ -38,6 +38,12 @@ importers:
       '@noetaris/harness-testing':
         specifier: link:../testing
         version: link:../testing
+      '@noetaris/harness-types':
+        specifier: link:../types
+        version: link:../types
+      '@opentelemetry/api':
+        specifier: ^1.9.1
+        version: 1.9.1
       '@opentelemetry/sdk-trace-base':
         specifier: ^2.7.1
         version: 2.7.1(@opentelemetry/api@1.9.1)

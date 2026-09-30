@@ -5,6 +5,7 @@ import { MockObserver } from '@noetaris/harness-testing'
 import { MockClaude, MockClaudeEmptyQueueError } from './mock-claude.js'
 import type { Agent } from '@noetaris/harness'
 import type { StepContext } from '@noetaris/harness'
+import { passthroughWithin } from './test-support.js'
 
 // -----------------------------------------------------------------------
 // Shared response shape (structural, no import from harness-types)
@@ -93,10 +94,10 @@ describe('MockClaude', () => {
       const response: LLMResponse = { text: 'hello', toolCalls: [], stopReason: 'end_turn' }
       const claude = new MockClaude(response)
       const observer = new MockObserver()
-      const stepCtx: StepContext = { sessionId: 's1', agentId: 'a1', stepName: 'step1' }
+      const stepCtx: StepContext = { sessionId: 's1', agentId: 'a1', runId: 'r', stepName: 'step1' }
 
       // act
-      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx } })
+      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx, within: passthroughWithin } })
 
       // assert
       expect(observer.calls.onEvent).toHaveLength(1)
@@ -114,10 +115,10 @@ describe('MockClaude', () => {
       const response: LLMResponse = { text: 'hi', toolCalls: [], stopReason: 'end_turn' }
       const claude = new MockClaude(response)
       const observer = new MockObserver()
-      const stepCtx: StepContext = { sessionId: 'ctx-session', agentId: 'ctx-agent', stepName: 'step1' }
+      const stepCtx: StepContext = { sessionId: 'ctx-session', agentId: 'ctx-agent', runId: 'r', stepName: 'step1' }
 
       // act
-      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx } })
+      await claude.invoke([], { telemetry: { observer, stepContext: stepCtx, within: passthroughWithin } })
 
       // assert
       expect(observer.calls.onEvent[0]?.ctx).toBe(stepCtx)

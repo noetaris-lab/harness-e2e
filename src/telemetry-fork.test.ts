@@ -5,6 +5,7 @@ import { MockObserver } from '@noetaris/harness-testing'
 import { MockClaude } from './mock-claude.js'
 import { MockClaude as AnthropicMockClaude } from '@noetaris/harness-anthropic'
 import type { Agent } from '@noetaris/harness'
+import { passthroughWithin } from './test-support.js'
 
 // -----------------------------------------------------------------------
 // Per-call telemetry, proven through the real assembled stack: a fork whose
@@ -109,10 +110,10 @@ describe('Per-call telemetry — fork attribution and pairing', () => {
     const observer = {
       onEvent: (ctx: unknown, name: string, payload: unknown) => { recorded.push({ ctx, name, payload }) },
     }
-    const stepContext = { agentId: 'a1', sessionId: 's1', stepName: 'direct' }
+    const stepContext = { agentId: 'a1', sessionId: 's1', runId: 'r', stepName: 'direct' }
 
     // act
-    await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer, stepContext } })
+    await mock.invoke([{ role: 'user', content: 'hi' }], { telemetry: { observer, stepContext, within: passthroughWithin } })
 
     // assert — request then response, both on the passed stepContext, sharing one callId
     expect(recorded.map((r) => r.name)).toEqual(['llm.request', 'llm.response'])
