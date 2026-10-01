@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { TelemetryContext } from '@noetaris/harness'
 
-// LLM and LLMResponse shapes — re-declared structurally to avoid importing @noetaris/harness-types
-// (not linked in e2e; structural typing in TypeScript makes the implements clause unnecessary)
+// LLM shapes re-declared structurally on purpose: tests enqueue partial responses (no `usage`,
+// free-form `stopReason`) that the strict `@noetaris/harness-types` LLMResponse would reject.
 
 type Message =
   | { role: 'user'; content: string }
@@ -19,6 +19,9 @@ type LLMResponse = {
   stopReason: string
 }
 
+const MODEL_ID = 'mock'
+const PROVIDER_NAME = 'mock'
+
 export class MockClaudeEmptyQueueError extends Error {
   constructor() {
     super('MockClaude has no responses configured — call enqueue() before invoke')
@@ -26,6 +29,11 @@ export class MockClaudeEmptyQueueError extends Error {
   }
 }
 
+/**
+ * A test LLM with a response queue. Each `invoke` reports like a real adapter: `llm.request`,
+ * then the answer inside the request's scope, then `llm.response` — or `llm.error` when it
+ * throws (e.g. an empty queue), with the same callId, before the error propagates.
+ */
 export class MockClaude {
   lastMessages: Message[]
   private queue: LLMResponse[]
@@ -52,22 +60,33 @@ export class MockClaude {
   }
 
   async invoke(messages: Message[], options?: { tools?: Tool[]; telemetry?: TelemetryContext }): Promise<LLMResponse> {
-    if (this.queue.length === 0) {
-      throw new MockClaudeEmptyQueueError()
+    const tc = options?.telemetry
+    const callId = randomUUID()
+    tc?.observer.onEvent?.(tc.stepContext, 'llm.request', { callId, modelId: MODEL_ID, providerName: PROVIDER_NAME })
+
+    const respond = async (): Promise<LLMResponse> => {
+      if (this.queue.length === 0) {
+        throw new MockClaudeEmptyQueueError()
+      }
+      // Sticky-last: dequeue only when more than one response remains
+      return this.queue.length > 1 ? this.queue.shift()! : this.queue[0]!
     }
 
-    this.lastMessages = messages
+    let response: LLMResponse
+    try {
+      response = tc !== undefined ? await tc.within('llm.request', { callId }, respond) : await respond()
+      this.lastMessages = messages
+    } catch (error) {
+      tc?.observer.onEvent?.(tc.stepContext, 'llm.error', { callId, modelId: MODEL_ID, providerName: PROVIDER_NAME, error })
+      throw error
+    }
 
-    // Sticky-last: dequeue only when more than one response remains
-    const response = this.queue.length > 1 ? this.queue.shift()! : this.queue[0]!
-
-    const tc = options?.telemetry
     tc?.observer.onEvent?.(tc.stepContext, 'llm.response', {
+      callId,
       tokens: { input: 0, output: 0 },
-      modelId: 'mock',
-      providerName: 'mock',
+      modelId: MODEL_ID,
+      providerName: PROVIDER_NAME,
       stopReason: response.stopReason,
-      callId: randomUUID(),
     })
 
     return response

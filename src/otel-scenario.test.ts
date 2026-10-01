@@ -1,12 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { createHarness, createAgent, field, required, composeObservers } from '@noetaris/harness'
 import { InMemorySessionStore } from '@noetaris/harness-store'
 import { createOtelObserver } from '@noetaris/harness-otel'
 import { MockObserver } from '@noetaris/harness-testing'
 import { MockClaude } from './mock-claude.js'
+import { spanFinder } from './otel-support.js'
+import { runTool } from '@noetaris/harness-types'
 
 // -----------------------------------------------------------------------
 // OTel SDK setup — created once for the entire suite
@@ -16,6 +17,7 @@ type OtelCtx = { llm: MockClaude }
 
 const exporter = new InMemorySpanExporter()
 const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+const { spanNamed } = spanFinder(exporter)
 
 // -----------------------------------------------------------------------
 // Schema — stateless, reused across all it() blocks
@@ -37,6 +39,7 @@ function makeAgent(mockClaude: MockClaude, store: InMemorySessionStore) {
       loop.start().step('run', {
         run: async (_state, ctx) => {
           await ctx.llm.invoke([])
+          await runTool(ctx, { id: 't1', name: 'lookup', input: {} }, async () => 'found')
           return { done: true }
         },
         route: () => 'done',
@@ -92,12 +95,54 @@ describe('OTelScenario', () => {
   })
 
   // -----------------------------------------------------------------------
-  // Group 1: Span count
+  // Group 1: Lifecycle spans of a complete run
   // -----------------------------------------------------------------------
 
-  describe('Span count', () => {
+  describe('Lifecycle spans', () => {
 
-    it('returns at least 3 finished spans after a complete agent run', async () => {
+    it('exports exactly one root span and one step span', async () => {
+      // arrange
+      const agent = makeAgent(mockClaude, store)
+
+      // act
+      await agent.run({}, { observer: otelObserver })
+
+      // assert
+      expect(exporter.getFinishedSpans().map(s => s.name).sort()).toEqual(['harness.run e2e-otel-agent', 'harness.step run'])
+    })
+
+    it('puts the run identity on the root span', async () => {
+      // arrange — a MockObserver alongside reports the run's own ids
+      const agent = makeAgent(mockClaude, store)
+      const recorder = new MockObserver()
+
+      // act
+      await agent.run({}, { observer: composeObservers([otelObserver, recorder]) })
+
+      // assert
+      const run = recorder.calls.onRunStart[0]!.ctx
+      const root = spanNamed('harness.run e2e-otel-agent')
+      expect(root.attributes['harness.agent.id']).toBe('e2e-otel-agent')
+      expect(root.attributes['harness.session.id']).toBe(run.sessionId)
+      expect(root.attributes['harness.run.id']).toBe(run.runId)
+      expect(run.runId).not.toBe(run.sessionId)
+      expect(root.attributes['harness.run.signal']).toBe('done')
+    })
+
+    it('names the step and records its outcome', async () => {
+      // arrange
+      const agent = makeAgent(mockClaude, store)
+
+      // act
+      await agent.run({}, { observer: otelObserver })
+
+      // assert
+      const step = spanNamed('harness.step run')
+      expect(step.attributes['harness.step.name']).toBe('run')
+      expect(step.attributes['harness.step.outcome']).toBe('ok')
+    })
+
+    it('writes no gen_ai attribute and no non-harness span for a run with an LLM call and a tool', async () => {
       // arrange
       const agent = makeAgent(mockClaude, store)
 
@@ -106,159 +151,40 @@ describe('OTelScenario', () => {
 
       // assert
       const spans = exporter.getFinishedSpans()
-      expect(spans.length).toBeGreaterThanOrEqual(3)
+      expect(spans.filter(s => !s.name.startsWith('harness.')).map(s => s.name)).toEqual([])
+      const keys = spans.flatMap(s => [...Object.keys(s.attributes), ...s.events.flatMap(e => Object.keys(e.attributes ?? {}))])
+      expect(keys.filter(k => k.startsWith('gen_ai.'))).toEqual([])
+    })
+
+    it('records the LLM and tool events on the step span, in order', async () => {
+      // arrange
+      const agent = makeAgent(mockClaude, store)
+
+      // act
+      await agent.run({}, { observer: otelObserver })
+
+      // assert
+      expect(spanNamed('harness.step run').events.map(e => e.name)).toEqual(['llm.request', 'llm.response', 'tool.call', 'tool.result'])
+    })
+
+    it('nests the step under the root and ends every span', async () => {
+      // arrange
+      const agent = makeAgent(mockClaude, store)
+
+      // act
+      await agent.run({}, { observer: otelObserver })
+
+      // assert
+      const root = spanNamed('harness.run e2e-otel-agent')
+      const step = spanNamed('harness.step run')
+      expect(step.parentSpanContext?.spanId).toBe(root.spanContext().spanId)
+      for (const span of exporter.getFinishedSpans()) expect(span.endTime[0]).toBeGreaterThan(0)
     })
 
   })
 
   // -----------------------------------------------------------------------
-  // Group 2: Span names
-  // -----------------------------------------------------------------------
-
-  describe('Span names', () => {
-
-    let spans: ReadableSpan[]
-
-    beforeEach(async () => {
-      const agent = makeAgent(mockClaude, store)
-      await agent.run({}, { observer: otelObserver })
-      spans = exporter.getFinishedSpans()
-    })
-
-    it('produces exactly one root span named invoke_agent e2e-otel-agent', () => {
-      // arrange
-      // spans captured in group beforeEach
-
-      // act
-      const rootSpans = spans.filter(s => s.name.startsWith('invoke_agent'))
-
-      // assert
-      expect(rootSpans).toHaveLength(1)
-      expect(rootSpans[0]!.name).toBe('invoke_agent e2e-otel-agent')
-    })
-
-    it('produces at least one step span including harness.step run', () => {
-      // arrange
-      // spans captured in group beforeEach
-
-      // act
-      const stepSpans = spans.filter(s => s.name.startsWith('harness.step'))
-
-      // assert
-      expect(stepSpans.length).toBeGreaterThanOrEqual(1)
-      expect(stepSpans.some(s => s.name === 'harness.step run')).toBe(true)
-    })
-
-    it('produces exactly one inference span named chat mock', () => {
-      // arrange
-      // spans captured in group beforeEach
-
-      // act
-      const chatSpans = spans.filter(s => s.name.startsWith('chat'))
-
-      // assert
-      expect(chatSpans).toHaveLength(1)
-      expect(chatSpans[0]!.name).toBe('chat mock')
-    })
-
-  })
-
-  // -----------------------------------------------------------------------
-  // Group 3: Span attributes
-  // -----------------------------------------------------------------------
-
-  describe('Span attributes', () => {
-
-    it('root span carries gen_ai.agent.id and gen_ai.conversation.id', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-      const handle = agent.run({}, { observer: otelObserver })
-      const sessionId = handle.sessionId
-      await handle
-
-      // act
-      const spans = exporter.getFinishedSpans()
-      const rootSpan = spans.find(s => s.name === 'invoke_agent e2e-otel-agent')
-
-      // assert
-      expect(rootSpan).toBeDefined()
-      expect(rootSpan!.attributes['gen_ai.agent.id']).toBe('e2e-otel-agent')
-      expect(rootSpan!.attributes['gen_ai.conversation.id']).toBe(sessionId)
-    })
-
-    it('step span carries gen_ai.step.name equal to run', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-      await agent.run({}, { observer: otelObserver })
-
-      // act
-      const spans = exporter.getFinishedSpans()
-      const stepSpan = spans.find(s => s.name === 'harness.step run')
-
-      // assert
-      expect(stepSpan).toBeDefined()
-      expect(stepSpan!.attributes['gen_ai.step.name']).toBe('run')
-    })
-
-    it('inference span carries gen_ai.request.model and gen_ai.provider.name', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-      await agent.run({}, { observer: otelObserver })
-
-      // act
-      const spans = exporter.getFinishedSpans()
-      const inferenceSpan = spans.find(s => s.name === 'chat mock')
-
-      // assert
-      expect(inferenceSpan).toBeDefined()
-      expect(inferenceSpan!.attributes['gen_ai.request.model']).toBe('mock')
-      expect(inferenceSpan!.attributes['gen_ai.provider.name']).toBe('mock')
-    })
-
-  })
-
-  // -----------------------------------------------------------------------
-  // Group 4: Span hierarchy and lifecycle
-  // -----------------------------------------------------------------------
-
-  describe('Span hierarchy and lifecycle', () => {
-
-    it('step span is a child of root span and inference span is a child of step span', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-      await agent.run({}, { observer: otelObserver })
-
-      // act
-      const spans = exporter.getFinishedSpans()
-      const rootSpan = spans.find(s => s.name === 'invoke_agent e2e-otel-agent')
-      const stepSpan = spans.find(s => s.name === 'harness.step run')
-      const inferenceSpan = spans.find(s => s.name === 'chat mock')
-
-      // assert
-      expect(rootSpan).toBeDefined()
-      expect(stepSpan).toBeDefined()
-      expect(inferenceSpan).toBeDefined()
-      expect(stepSpan!.parentSpanContext?.spanId).toBe(rootSpan!.spanContext().spanId)
-      expect(inferenceSpan!.parentSpanContext?.spanId).toBe(stepSpan!.spanContext().spanId)
-    })
-
-    it('all finished spans have endTime[0] greater than 0', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-      await agent.run({}, { observer: otelObserver })
-
-      // act
-      const spans = exporter.getFinishedSpans()
-
-      // assert
-      expect(spans.length).toBeGreaterThanOrEqual(3)
-      spans.forEach(s => expect(s.endTime[0]).toBeGreaterThan(0))
-    })
-
-  })
-
-  // -----------------------------------------------------------------------
-  // Group 5: Observer lifecycle events
+  // Group 2: Observer lifecycle events alongside the otel observer
   // -----------------------------------------------------------------------
 
   describe('Observer lifecycle events', () => {
@@ -267,13 +193,11 @@ describe('OTelScenario', () => {
     let composedObserver: ReturnType<typeof composeObservers>
 
     beforeEach(() => {
-      exporter.reset()
-      mockClaude.enqueue({ text: 'ok', toolCalls: [], stopReason: 'end' })
       mockObserver = new MockObserver()
       composedObserver = composeObservers([otelObserver, mockObserver])
     })
 
-    it('onRunStart fires exactly once during a complete run', async () => {
+    it('fires onRunStart once, onRunEnd once, onStepStart for the step and an llm.response event', async () => {
       // arrange
       const agent = makeAgent(mockClaude, store)
 
@@ -282,116 +206,61 @@ describe('OTelScenario', () => {
 
       // assert
       expect(mockObserver.calls.onRunStart).toHaveLength(1)
-      expect(mockObserver.calls.onRunStart[0]!.ctx.sessionId).toEqual(expect.any(String))
-    })
-
-    it('onRunEnd fires exactly once during a complete run', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-
-      // act
-      await agent.run({}, { observer: composedObserver })
-
-      // assert
       expect(mockObserver.calls.onRunEnd).toHaveLength(1)
-      expect(mockObserver.calls.onRunEnd[0]!.event.signal).toEqual(expect.any(String))
-    })
-
-    it('onStepStart fires at least once during a complete run', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-
-      // act
-      await agent.run({}, { observer: composedObserver })
-
-      // assert
-      expect(mockObserver.calls.onStepStart.length).toBeGreaterThanOrEqual(1)
-      expect(mockObserver.calls.onStepStart.some(c => c.ctx.stepName === 'run')).toBe(true)
-    })
-
-    it('onEvent fires at least once with an llm.response event', async () => {
-      // arrange
-      const agent = makeAgent(mockClaude, store)
-
-      // act
-      await agent.run({}, { observer: composedObserver })
-
-      // assert
-      expect(mockObserver.calls.onEvent.length).toBeGreaterThanOrEqual(1)
-      const llmResponseCall = mockObserver.calls.onEvent.find(c => c.name === 'llm.response')
-      expect(llmResponseCall).toBeDefined()
+      expect(mockObserver.calls.onRunEnd[0]!.event.signal).toBe('done')
+      expect(mockObserver.calls.onStepStart.map(c => c.ctx.stepName)).toEqual(['run'])
+      expect(mockObserver.calls.onEvent.map(c => c.name)).toContain('llm.response')
     })
 
   })
 
   // -----------------------------------------------------------------------
-  // Group 5b: Interrupt / resume under the otel observer
+  // Group 3: Interrupt / resume under the otel observer
   //
-  // Guards the root-span-leak and orphaned-step-span classes of bug: a run
-  // paused on an interrupt (and later resumed) must still end every span it
-  // opened. The otel and core suites each exercise one half of this in
-  // isolation — this scenario combines them.
+  // A run paused on an interrupt (and later resumed) must still end every span it opened.
   // -----------------------------------------------------------------------
 
   describe('Interrupt / resume under otel', () => {
 
-    it('interrupted run ends its root and step spans; no span is left unfinished', async () => {
+    it('an interrupted run ends its root and step spans', async () => {
       // arrange
       const agent = makeInterruptAgent(mockClaude, store)
 
-      // act — first run pauses on the interrupt
+      // act
       const result = await agent.run({ name: null }, { observer: otelObserver })
 
-      // assert — the run paused, and every span opened so far has been ended
+      // assert
       expect(result.signal).toBe('$interrupt')
       const spans = exporter.getFinishedSpans()
-      const rootSpans = spans.filter(s => s.name.startsWith('invoke_agent'))
-      const stepSpans = spans.filter(s => s.name.startsWith('harness.step'))
-      expect(rootSpans).toHaveLength(1)
-      expect(stepSpans.some(s => s.name === 'harness.step ask')).toBe(true)
+      const root = spans.filter(s => s.name === 'harness.run e2e-otel-interrupt-agent')
+      const step = spans.filter(s => s.name === 'harness.step ask')
+      expect(root).toHaveLength(1)
+      expect(root[0]!.attributes['harness.run.signal']).toBe('$interrupt')
+      expect(step).toHaveLength(1)
+      expect(step[0]!.attributes['harness.step.outcome']).toBe('interrupt')
     })
 
-    it('resuming the interrupted run reuses the same observer and opens a fresh, properly-ended root span', async () => {
+    it('resuming with the same observer opens a fresh, ended root span', async () => {
       // arrange
-      mockClaude.enqueue({ text: 'ok', toolCalls: [], stopReason: 'end' })
       const agent = makeInterruptAgent(mockClaude, store)
       const turn1 = agent.run({ name: null }, { observer: otelObserver })
       await turn1
-      const sessionId = turn1.sessionId
-
-      // act — resume with the SAME observer instance (the double-onRunStart shape)
-      const resumed = await agent.resume('Alice', sessionId, 'name-prompt', { observer: otelObserver })
-
-      // assert — resume completed and produced a second, independently-ended root span
-      expect(resumed.signal).toBe('done')
-      const rootSpans = exporter.getFinishedSpans().filter(s => s.name.startsWith('invoke_agent'))
-      expect(rootSpans).toHaveLength(2)
-      // every root span is finished (endTime populated) — none leaked across the pause
-      expect(rootSpans.every(s => s.endTime[0] > 0)).toBe(true)
-    })
-
-  })
-
-  // -----------------------------------------------------------------------
-  // Group 6: Exporter isolation between tests
-  // -----------------------------------------------------------------------
-
-  describe('Exporter isolation between tests', () => {
-
-    it('exporter starts empty at the beginning of each test after reset', () => {
-      // arrange — beforeEach calls exporter.reset()
 
       // act
-      const spansBefore = exporter.getFinishedSpans()
+      const resumed = await agent.resume('Alice', turn1.sessionId, 'name-prompt', { observer: otelObserver })
 
       // assert
-      expect(spansBefore).toHaveLength(0)
+      expect(resumed.signal).toBe('done')
+      const roots = exporter.getFinishedSpans().filter(s => s.name === 'harness.run e2e-otel-interrupt-agent')
+      expect(roots).toHaveLength(2)
+      expect(roots[0]!.spanContext().spanId).not.toBe(roots[1]!.spanContext().spanId)
+      expect(roots.map(r => r.attributes['harness.run.signal'])).toEqual(['$interrupt', 'done'])
     })
 
   })
 
   // -----------------------------------------------------------------------
-  // Group 7: Fork pauses and failures under otel
+  // Group 4: Fork pauses and failures under otel
   //
   // A fork node's own step span must be ended and exported whether the fork
   // completes, pauses (interrupt or stop) or fails — otherwise its branch spans
@@ -426,10 +295,10 @@ describe('OTelScenario', () => {
       const spans = exporter.getFinishedSpans()
       const find = (name: string) => spans.find(s => s.name === name)
       return {
-        root: find('invoke_agent e2e-otel-fork-agent'),
+        root: find('harness.run e2e-otel-fork-agent'),
         fork: find('harness.step review'),
-        credit: find('branch credit'),
-        fraud: find('branch fraud'),
+        credit: find('harness.branch credit'),
+        fraud: find('harness.branch fraud'),
       }
     }
 
@@ -458,7 +327,7 @@ describe('OTelScenario', () => {
       expect(result.signal).toBe('$interrupt')
       const s = forkSpans()
       expectBranchesUnderFork(s)
-      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('interrupt')
+      expect(s.fork!.attributes['harness.step.outcome']).toBe('interrupt')
     })
 
     it('a fork stopped mid-flight exports its fork step span with outcome stopped', async () => {
@@ -483,7 +352,7 @@ describe('OTelScenario', () => {
       expect(result.signal).toBeNull()
       const s = forkSpans()
       expectBranchesUnderFork(s)
-      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('stopped')
+      expect(s.fork!.attributes['harness.step.outcome']).toBe('stopped')
     })
 
     it('a failed fork exports its fork step span with ERROR status and outcome error', async () => {
@@ -502,7 +371,8 @@ describe('OTelScenario', () => {
       const s = forkSpans()
       expectBranchesUnderFork(s)
       expect(s.fork!.status.code).toBe(2) // SpanStatusCode.ERROR
-      expect(s.fork!.attributes['gen_ai.step.outcome']).toBe('error')
+      expect(s.fork!.attributes['harness.step.outcome']).toBe('error')
+      expect(s.fork!.attributes['error.type']).toBe('Error')
     })
 
     it('a route-only step exports its step span', async () => {
@@ -522,11 +392,11 @@ describe('OTelScenario', () => {
       // assert
       expect(result.signal).toBe('done')
       const spans = exporter.getFinishedSpans()
-      const root = spans.find(s => s.name === 'invoke_agent e2e-otel-route-only-agent')
+      const root = spans.find(s => s.name === 'harness.run e2e-otel-route-only-agent')
       const decide = spans.find(s => s.name === 'harness.step decide')
       expect(decide).toBeDefined()
       expect(decide!.parentSpanContext?.spanId).toBe(root!.spanContext().spanId)
-      expect(decide!.attributes['gen_ai.step.outcome']).toBe('ok')
+      expect(decide!.attributes['harness.step.outcome']).toBe('ok')
     })
 
   })

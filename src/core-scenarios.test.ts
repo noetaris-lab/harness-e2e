@@ -89,7 +89,7 @@ describe('MockClaude', () => {
 
   describe('observer and message capture', () => {
 
-    it('emits llm.response event with correct payload on successful invoke', async () => {
+    it('emits llm.request then llm.response with the response payload on a successful invoke', async () => {
       // arrange
       const response: LLMResponse = { text: 'hello', toolCalls: [], stopReason: 'end_turn' }
       const claude = new MockClaude(response)
@@ -100,9 +100,8 @@ describe('MockClaude', () => {
       await claude.invoke([], { telemetry: { observer, stepContext: stepCtx, within: passthroughWithin } })
 
       // assert
-      expect(observer.calls.onEvent).toHaveLength(1)
-      expect(observer.calls.onEvent[0]?.name).toBe('llm.response')
-      expect(observer.calls.onEvent[0]?.payload).toMatchObject({
+      expect(observer.calls.onEvent.map(e => e.name)).toEqual(['llm.request', 'llm.response'])
+      expect(observer.calls.onEvent[1]?.payload).toMatchObject({
         tokens: { input: 0, output: 0 },
         modelId: 'mock',
         providerName: 'mock',

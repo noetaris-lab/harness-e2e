@@ -2,13 +2,14 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { context, trace } from '@opentelemetry/api'
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { createHarness, createAgent, field, required, type StepDef } from '@noetaris/harness'
 import { InMemorySessionStore } from '@noetaris/harness-store'
-import { createOtelObserver, type OtelObserverOptions } from '@noetaris/harness-otel'
+import { createOtelObserver } from '@noetaris/harness-otel'
+import { genai, type GenAIOptions } from '@noetaris/harness-otel-genai'
 import { MockClaude } from '@noetaris/harness-anthropic'
 import { Ollama } from '@noetaris/harness-ollama'
 import { runTool } from '@noetaris/harness-types'
+import { spanFinder } from './otel-support.js'
 
 // -----------------------------------------------------------------------
 // OTel SDK setup — one provider for the file. register() installs the real
@@ -23,27 +24,7 @@ const RESPONSE = { text: 'the answer', toolCalls: [], stopReason: 'end' as const
 type StepCtx = Parameters<NonNullable<StepDef['run']>>[1]
 type LlmCtx = { llm: MockClaude | Ollama }
 
-// -----------------------------------------------------------------------
-// Span helpers
-// -----------------------------------------------------------------------
-
-function spansNamed(name: string): ReadableSpan[] {
-  return exporter.getFinishedSpans().filter((s) => s.name === name)
-}
-
-function spanNamed(name: string): ReadableSpan {
-  const found = spansNamed(name)
-  expect(found, `exactly one span named "${name}"`).toHaveLength(1)
-  return found[0]!
-}
-
-const idOf = (span: ReadableSpan): string => span.spanContext().spanId
-
-/** The exported span this span was started under. */
-function parentOf(span: ReadableSpan): ReadableSpan | undefined {
-  const parentId = span.parentSpanContext?.spanId
-  return exporter.getFinishedSpans().find((s) => idOf(s) === parentId)
-}
+const { spansNamed, spanNamed, idOf, parentOf } = spanFinder(exporter)
 
 // -----------------------------------------------------------------------
 // Agents
@@ -81,7 +62,7 @@ function callerAgent(name: string, work: (ctx: StepCtx) => Promise<void>) {
   return createAgent(name, h, {})
 }
 
-const newObserver = (options?: OtelObserverOptions) => createOtelObserver(provider.getTracer('@noetaris/e2e'), options)
+const newObserver = (options?: GenAIOptions) => createOtelObserver(provider.getTracer('@noetaris/e2e'), { extensions: [genai(options)] })
 
 describe('Active OTel context around step, tool and LLM execution', () => {
 
@@ -153,8 +134,8 @@ describe('Active OTel context around step, tool and LLM execution', () => {
       const stepB = parentOf(spanNamed('invoke_agent sub-b'))
       expect(stepA?.name).toBe('harness.step sa')
       expect(stepB?.name).toBe('harness.step sb')
-      expect(parentOf(stepA!)?.name).toBe('branch a')
-      expect(parentOf(stepB!)?.name).toBe('branch b')
+      expect(parentOf(stepA!)?.name).toBe('harness.branch a')
+      expect(parentOf(stepB!)?.name).toBe('harness.branch b')
       expect(stepA).not.toBe(stepB)
     })
 
@@ -195,8 +176,8 @@ describe('Active OTel context around step, tool and LLM execution', () => {
       const steps = spansNamed('harness.step work')
       expect(roots).toHaveLength(2)
       expect(steps).toHaveLength(2)
-      const pausedStep = steps.find((s) => s.attributes['gen_ai.step.outcome'] === 'interrupt')!
-      const resumedStep = steps.find((s) => s.attributes['gen_ai.step.outcome'] === 'ok')!
+      const pausedStep = steps.find((s) => s.attributes['harness.step.outcome'] === 'interrupt')!
+      const resumedStep = steps.find((s) => s.attributes['harness.step.outcome'] === 'ok')!
       expect(parentOf(spanNamed('invoke_agent sub'))).toBe(resumedStep)
       expect(parentOf(spanNamed('invoke_agent sub'))).not.toBe(pausedStep)
       expect(parentOf(resumedStep)).not.toBe(parentOf(pausedStep))
@@ -270,7 +251,7 @@ describe('Active OTel context around step, tool and LLM execution', () => {
       const exported = exporter.getFinishedSpans().map(idOf)
       const root = spanNamed('invoke_agent main')
       const step = spanNamed('harness.step work')
-      expect(step.attributes['gen_ai.step.outcome']).toBe('ok')
+      expect(step.attributes['harness.step.outcome']).toBe('ok')
       for (const subRoot of [spanNamed('invoke_agent sub-a'), spanNamed('invoke_agent sub-b')]) {
         expect(exported.indexOf(idOf(subRoot))).toBeLessThan(exported.indexOf(idOf(step)))
         expect(exported.indexOf(idOf(subRoot))).toBeLessThan(exported.indexOf(idOf(root)))
@@ -279,20 +260,20 @@ describe('Active OTel context around step, tool and LLM execution', () => {
   })
 
   // -----------------------------------------------------------------------
-  // Content reaches the chat span only when the adapter and the observer both allow it
+  // Content reaches the chat span only when the adapter and the extension both allow it
   // -----------------------------------------------------------------------
 
   describe('content capture gates', () => {
 
     const cases = [
-      { name: 'adapter captureIO on and both observer flags on', adapter: true, inputs: true, outputs: true, prompt: true, completion: true },
-      { name: 'adapter captureIO on and observer flags off', adapter: true, inputs: false, outputs: false, prompt: false, completion: false },
-      { name: 'adapter captureIO off and observer flags on', adapter: false, inputs: true, outputs: true, prompt: false, completion: false },
-      { name: 'adapter captureIO off and observer flags off', adapter: false, inputs: false, outputs: false, prompt: false, completion: false },
-      { name: 'adapter captureIO on and only captureInputs on', adapter: true, inputs: true, outputs: false, prompt: true, completion: false },
+      { name: 'adapter captureIO on and both capture options on', adapter: true, inputs: true, outputs: true, input: true, output: true },
+      { name: 'adapter captureIO on and capture options off', adapter: true, inputs: false, outputs: false, input: false, output: false },
+      { name: 'adapter captureIO off and capture options on', adapter: false, inputs: true, outputs: true, input: false, output: false },
+      { name: 'adapter captureIO off and capture options off', adapter: false, inputs: false, outputs: false, input: false, output: false },
+      { name: 'adapter captureIO on and only captureInputs on', adapter: true, inputs: true, outputs: false, input: true, output: false },
     ]
 
-    it.each(cases)('$name', async ({ adapter, inputs, outputs, prompt, completion }) => {
+    it.each(cases.map((c) => [c.name, c] as const))('%s', async (_name, { adapter, inputs, outputs, input, output }) => {
       // arrange
       const observer = newObserver({ captureInputs: inputs, captureOutputs: outputs })
       const agent = subAgent('main', new MockClaude(RESPONSE, { captureIO: adapter }))
@@ -302,12 +283,12 @@ describe('Active OTel context around step, tool and LLM execution', () => {
 
       // assert
       const chat = spanNamed('chat mock')
-      const promptEvent = chat.events.find((e) => e.name === 'gen_ai.content.prompt')
-      const completionEvent = chat.events.find((e) => e.name === 'gen_ai.content.completion')
-      expect(promptEvent !== undefined).toBe(prompt)
-      expect(completionEvent !== undefined).toBe(completion)
-      if (promptEvent) expect(String(promptEvent.attributes?.['gen_ai.prompt'])).toContain('hi')
-      if (completionEvent) expect(String(completionEvent.attributes?.['gen_ai.completion'])).toContain('the answer')
+      const inputMessages = chat.attributes['gen_ai.input.messages']
+      const outputMessages = chat.attributes['gen_ai.output.messages']
+      expect(inputMessages !== undefined).toBe(input)
+      expect(outputMessages !== undefined).toBe(output)
+      if (inputMessages !== undefined) expect(String(inputMessages)).toContain('"hi"')
+      if (outputMessages !== undefined) expect(String(outputMessages)).toContain('"the answer"')
     })
   })
 })

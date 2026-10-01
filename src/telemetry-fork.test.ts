@@ -14,9 +14,6 @@ import { passthroughWithin } from './test-support.js'
 // carry its own branchPath — no cross-attribution. callId pairing and the
 // direct-call (no-harness) path are proven with the anthropic package mock,
 // which emits both llm.request and llm.response with one shared callId.
-//
-// LLM/response shapes are re-declared structurally (e2e does not import
-// @noetaris/harness-types), matching the convention in mock-claude.ts.
 // -----------------------------------------------------------------------
 
 // The branch steps reach the injected adapter through ctx.llm.
