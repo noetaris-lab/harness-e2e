@@ -28,6 +28,7 @@ export function spanFinder(exporter: InMemorySpanExporter) {
 export type RunLinkRef =
   | { readonly type: 'resumed_from'; readonly runId: string }
   | { readonly type: 'branched_from'; readonly sessionId: string; readonly runId: string }
+  | { readonly type: 'continued_from'; readonly runId: string }
 
 /**
  * `later` is a root span in its own trace with exactly one link, to `earlier`'s span context,
@@ -42,6 +43,9 @@ export function expectLinkedTo(later: ReadableSpan, earlier: ReadableSpan, ref: 
   expect(later.spanContext().traceId, 'each segment is its own trace').not.toBe(earlier.spanContext().traceId)
   if (ref.type === 'resumed_from') {
     expect(later.attributes['harness.resumed_from.run_id']).toBe(ref.runId)
+  } else if (ref.type === 'continued_from') {
+    expect(later.attributes['harness.continued_from.run_id']).toBe(ref.runId)
+    expect(later.attributes).not.toHaveProperty('harness.resumed_from.run_id')
   } else {
     expect(later.attributes['harness.branched_from.session_id']).toBe(ref.sessionId)
     expect(later.attributes['harness.branched_from.run_id']).toBe(ref.runId)

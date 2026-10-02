@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { createHarness, createAgent, field, type Observer, type SessionStore } from '@noetaris/harness'
@@ -286,6 +287,77 @@ describe('Span links between resumed and branched runs', () => {
       } finally {
         await pool.end()
       }
+    })
+  })
+
+  describe('new turns and requests', () => {
+
+    it.each(stores)('a new turn on a completed session links to the previous run ($name)', async ({ make }) => {
+      // arrange
+      const agent = oneStep(make())
+      const first = agent.run({}, { sessionId: 's1', observer: newObserver() })
+      expect((await first).signal).toBe('done')
+
+      // act
+      const next = await agent.run({}, { sessionId: 's1', observer: newObserver() })
+
+      // assert
+      expect(next.signal).toBe('done')
+      const [root0, root1] = rootSpans('one')
+      expectLinkedTo(root1!, root0!, { type: 'continued_from', runId: first.runId })
+    })
+
+    it.skipIf(pgUrl === undefined)('a new turn on a completed Postgres session links to the previous run', async () => {
+      // arrange
+      const pool = new Pool({ connectionString: pgUrl })
+      try {
+        const store = new PostgresSessionStore({ pool })
+        await store.migrate()
+        const agent = oneStep(store)
+        const sessionId = randomUUID()
+        const first = agent.run({}, { sessionId, observer: newObserver() })
+        await first
+
+        // act
+        await agent.run({}, { sessionId, observer: newObserver() })
+
+        // assert
+        const [root0, root1] = rootSpans('one')
+        expectLinkedTo(root1!, root0!, { type: 'continued_from', runId: first.runId })
+      } finally {
+        await pool.end()
+      }
+    })
+
+    it('every root span of a turn carries harness.request.id, the resumed one included', async () => {
+      // arrange
+      const agent = twoStep(new InMemorySessionStore())
+      const first = await agent.run({}, { sessionId: 's1', requestId: 'r1', observer: newObserver() })
+      expect(first.signal).toBe('$interrupt')
+
+      // act
+      const resumed = await agent.resume('yes', 's1', 'q1', { observer: newObserver() })
+
+      // assert
+      expect(resumed.signal).toBe('done')
+      const roots = rootSpans('two')
+      expect(roots).toHaveLength(2)
+      for (const root of roots) expect(root.attributes['harness.request.id']).toBe('r1')
+    })
+
+    it('a fork puts harness.request.id on the root span only, not on its branch spans', async () => {
+      // arrange
+      const agent = forkAgent(new InMemorySessionStore())
+
+      // act
+      await agent.run({}, { sessionId: 's1', requestId: 'r1', observer: newObserver() })
+
+      // assert
+      const [root] = rootSpans('forked')
+      expect(root!.attributes['harness.request.id']).toBe('r1')
+      const branches = [...spansNamed('harness.branch a'), ...spansNamed('harness.branch b')]
+      expect(branches).toHaveLength(2)
+      for (const branch of branches) expect(branch.attributes).not.toHaveProperty('harness.request.id')
     })
   })
 })
