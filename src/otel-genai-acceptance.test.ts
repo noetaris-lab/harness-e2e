@@ -372,11 +372,11 @@ describe('GenAI extension acceptance', () => {
 
       // act / assert
       await agent.run({}, { observer: observerA })
-      expect(await usage(readerA)).toEqual([0])
+      expect(await usage(readerA)).toEqual([3])
       expect(await usage(readerB)).toEqual([])
 
       await agent.run({}, { observer: observerB })
-      expect(await usage(readerB)).toEqual([0])
+      expect(await usage(readerB)).toEqual([3])
       expect(pointsOf(await readerA.metrics(), 'gen_ai.invoke_agent.duration').map((p) => (p.value as { count: number }).count)).toEqual([1]) // as: a histogram point's value
     })
   })
