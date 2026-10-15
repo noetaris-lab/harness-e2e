@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { Claude } from '@noetaris/harness-anthropic'
 import { OpenAI } from '@noetaris/harness-openai'
+import { acceptsCacheBreakpoints } from '@noetaris/harness-openai-models'
 import { Gemini } from '@noetaris/harness-google'
 import { Ollama } from '@noetaris/harness-ollama'
 import type { TelemetryContext } from '@noetaris/harness'
@@ -27,6 +28,10 @@ import type { TelemetryContext } from '@noetaris/harness'
 // request to Anthropic's API) need ANTHROPIC_API_KEY + LIVE_ANTHROPIC_MODEL, the OpenAI
 // retention / key case OPENAI_API_KEY + LIVE_OPENAI_MODEL, and the Ollama keepAlive case
 // LIVE_OLLAMA_MODEL and a reachable server.
+//
+// OpenAI cache breakpoints need OPENAI_API_KEY + LIVE_OPENAI_CACHE_MODEL (a gpt-5.6 or later model;
+// an older one fails the case). The older-model case uses LIVE_OPENAI_MODEL and skips when that
+// model accepts cache breakpoints.
 // -----------------------------------------------------------------------
 
 type Invoke = Claude['invoke']
@@ -298,6 +303,65 @@ describe('Call controls (live)', () => {
 
       // act
       const res = await llm.invoke(QUESTION)
+
+      // assert
+      expect(res.stopReason).toBe('end')
+    })
+  })
+
+  const cacheModel = process.env['LIVE_OPENAI_CACHE_MODEL']
+  const cacheSkip = needs('OPENAI_API_KEY', 'LIVE_OPENAI_CACHE_MODEL')
+  describe.skipIf(cacheSkip !== null)(cacheSkip === null ? 'OpenAI cache breakpoints' : `OpenAI cache breakpoints (skipped: ${cacheSkip})`, () => {
+
+    // About 3 600 tokens: above OpenAI's 1 024-token minimum. A random tag keeps the prefix new.
+    const stableText = (tag: string): string =>
+      Array.from({ length: 110 }, (_, i) => `Reference line ${i + 1} (${tag}): the archive keeps this sentence unchanged.`).join('\n')
+    const ASK = [{ role: 'user' as const, content: 'Reply with the single word OK.' }]
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+    it('reads a marked stable system block from cache on a later call whose next block differs, and reports the writes under the 30m TTL', async () => {
+      // arrange
+      expect(acceptsCacheBreakpoints(cacheModel!), `LIVE_OPENAI_CACHE_MODEL must be a gpt-5.6 or later model (got "${cacheModel}")`).toBe(true)
+      const llm = new OpenAI(cacheModel!, { maxTokens: 300 })
+      const stable = { type: 'text' as const, text: stableText(crypto.randomUUID()), cachePoint: true as const }
+      // A fresh second block each call: the developer message's end never repeats, so only an
+      // entry ending at the stable block can be read.
+      const system = () => [stable, { type: 'text' as const, text: `Session ${crypto.randomUUID()}.` }]
+
+      // act
+      const first = await llm.invoke(ASK, { system: system() })
+      // checked before the wait, so a missing split fails without the later paid calls
+      expect(first.usage.cacheWriteTokens, `first usage: ${JSON.stringify(first.usage)}`).toBeGreaterThan(0)
+      expect(first.usage.cacheWriteTokensByTtl).toEqual({ '30m': first.usage.cacheWriteTokens })
+      const attempts: Array<typeof first.usage> = []
+      for (let i = 0; i < 3; i++) {
+        await wait(10_000)
+        const later = await llm.invoke(ASK, { system: system() })
+        attempts.push(later.usage)
+        if ((later.usage.cacheReadTokens ?? 0) > 0) break
+      }
+
+      // assert
+      const hit = attempts.find((u) => (u.cacheReadTokens ?? 0) > 0)
+      expect(hit, `later usages: ${JSON.stringify(attempts)}`).toBeDefined()
+      expect(hit!.cacheReadTokens).toBeGreaterThan(1024)
+      expect(hit!.cacheReadTokens).toBeLessThan(hit!.inputTokens)
+    })
+  })
+
+  const olderModel = process.env['LIVE_OPENAI_MODEL']
+  const olderSkip = needs('OPENAI_API_KEY', 'LIVE_OPENAI_MODEL')
+    ?? (acceptsCacheBreakpoints(olderModel!) ? 'LIVE_OPENAI_MODEL accepts cache breakpoints; this case needs an older model' : null)
+  describe.skipIf(olderSkip !== null)(olderSkip === null ? 'OpenAI cache breakpoints on older models' : `OpenAI cache breakpoints on older models (skipped: ${olderSkip})`, () => {
+    it('sends a request with cache points to a model that predates gpt-5.6 without an error', async () => {
+      // arrange
+      const llm = new OpenAI(olderModel!, { temperature: 0 })
+
+      // act
+      const res = await llm.invoke(
+        [{ role: 'user', content: [{ type: 'text', text: 'What is 2 + 2?', cachePoint: true }] }],
+        { system: [{ type: 'text', text: 'Be brief.', cachePoint: true }] },
+      )
 
       // assert
       expect(res.stopReason).toBe('end')

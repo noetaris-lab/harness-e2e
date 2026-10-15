@@ -29,6 +29,9 @@ importers:
       '@noetaris/harness-openai':
         specifier: link:../openai
         version: link:../openai
+      '@noetaris/harness-openai-models':
+        specifier: link:../openai-models
+        version: link:../openai-models
       '@noetaris/harness-otel':
         specifier: link:../otel
         version: link:../otel

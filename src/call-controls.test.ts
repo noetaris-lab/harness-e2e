@@ -212,5 +212,26 @@ describe('call controls across packages', () => {
       expect(responses).toHaveLength(1)
       expect((responses[0] as { tokens: unknown }).tokens).toEqual({ input: 100, output: 5, cacheWrite: 30, cacheWriteByTtl: { '5m': 10, '1h': 20 } })
     })
+
+    it('the TTL split reaches the GenAI cache-write counter and chat span as one point per TTL', async () => {
+      // arrange
+      const reader = new PullMetricReader()
+      const meterProvider = new MeterProvider({ readers: [reader] })
+      const llm = new MockClaude(answer({ inputTokens: 100, outputTokens: 5, cacheWriteTokens: 30, cacheWriteTokensByTtl: { '5m': 10, '1h': 20 } }))
+      const agent = stepAgent(llm, async (ctx) => { await ctx.llm.invoke(MESSAGES) })
+
+      // act
+      await agent.run({}, { observer: withGenai({ meterProvider }) })
+
+      // assert
+      const points = pointsOf(await reader.metrics(), 'gen_ai.client.inference.usage.cache_write.input_tokens')
+      const byTtl = points.map((p) => [p.attributes['harness.cache.ttl'], p.value] as [unknown, number]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+      expect(byTtl).toEqual([['1h', 20], ['5m', 10]])
+      expect(byTtl.reduce((sum, [, value]) => sum + value, 0)).toBe(30)
+      const chat = spanNamed('chat mock')
+      expect(chat.attributes['gen_ai.usage.cache_write.input_tokens']).toBe(30)
+      expect(chat.attributes['harness.usage.cache_write.5m.input_tokens']).toBe(10)
+      expect(chat.attributes['harness.usage.cache_write.1h.input_tokens']).toBe(20)
+    })
   })
 })

@@ -26,6 +26,7 @@
     "@noetaris/harness-mcp": "link:../mcp",
     "@noetaris/harness-ollama": "link:../ollama",
     "@noetaris/harness-openai": "link:../openai",
+    "@noetaris/harness-openai-models": "link:../openai-models",
     "@noetaris/harness-otel": "link:../otel",
     "@noetaris/harness-otel-genai": "link:../otel-genai",
     "@noetaris/harness-store": "link:../store",
