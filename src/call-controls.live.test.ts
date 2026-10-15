@@ -22,6 +22,11 @@ import type { TelemetryContext } from '@noetaris/harness'
 //
 // A provider that is enabled and fails FAILS the run; it is never skipped.
 // The Ollama case prints two `[Ollama KV cache]` lines: inputTokens of the same prompt sent twice.
+//
+// Prompt-cache options use the same variables: the Anthropic cache TTL cases (including a raw
+// request to Anthropic's API) need ANTHROPIC_API_KEY + LIVE_ANTHROPIC_MODEL, the OpenAI
+// retention / key case OPENAI_API_KEY + LIVE_OPENAI_MODEL, and the Ollama keepAlive case
+// LIVE_OLLAMA_MODEL and a reachable server.
 // -----------------------------------------------------------------------
 
 type Invoke = Claude['invoke']
@@ -154,7 +159,7 @@ describe('Call controls (live)', () => {
         if (p.cacheFields.write === 'maybe' && cacheWriteTokens !== undefined) expect(typeof cacheWriteTokens).toBe('number')
 
         if (p.name === 'Ollama') {
-          // Ollama may count only newly evaluated tokens when it reuses its KV cache.
+          // Ollama 0.24.0 reports the full prompt even when it reuses its KV cache; older versions may count only new tokens.
           const again = await llm.invoke(QUESTION)
           console.info(`[Ollama KV cache] inputTokens, first call: ${res.usage.inputTokens}`)
           console.info(`[Ollama KV cache] inputTokens, same prompt again: ${again.usage.inputTokens}`)
@@ -226,6 +231,105 @@ describe('Call controls (live)', () => {
 
       // assert
       expect(['end', 'max_tokens']).toContain(res.stopReason)
+    })
+
+    it('splits cache writes by TTL: 1h for cache points, 5m for autoCache', async () => {
+      // arrange
+      const llm = new Claude(anthropicModel!, { maxTokens: 20, autoCache: true, cacheTtl: { points: '1h', auto: '5m' } })
+      const system = [{ type: 'text' as const, text: longText(crypto.randomUUID()), cachePoint: true as const }]
+      // a shorter tail after the 1h point, written by autoCache at 5m
+      const tail = longText(crypto.randomUUID()).split('\n').slice(0, 50).join('\n')
+      const messages = [{ role: 'user' as const, content: `${tail}\n\nReply with the single word OK.` }]
+      const responses: Array<{ tokens: { cacheWriteByTtl?: Record<string, number> } }> = []
+      const telemetry: TelemetryContext = {
+        observer: { onEvent: (_ctx, type, payload) => { if (type === 'llm.response') responses.push(payload as (typeof responses)[number]) } },
+        stepContext: { agentId: 'live', sessionId: 'live', runId: 'live', stepName: 'call' },
+        within: (_type, _payload, fn) => fn(),
+      }
+
+      // act
+      const first = await llm.invoke(messages, { system, telemetry })
+      const second = await llm.invoke(messages, { system })
+
+      // assert
+      const split = first.usage.cacheWriteTokensByTtl ?? {}
+      const usage = `first usage: ${JSON.stringify(first.usage)}`
+      expect(split['1h'], usage).toBeGreaterThan(0)
+      expect(split['5m'], usage).toBeGreaterThan(0)
+      expect(split['5m']! + split['1h']!, usage).toBe(first.usage.cacheWriteTokens)
+      expect(responses[0]?.tokens.cacheWriteByTtl).toEqual(first.usage.cacheWriteTokensByTtl)
+      expect(second.usage.cacheReadTokens, `second usage: ${JSON.stringify(second.usage)}`).toBeGreaterThan(0)
+    })
+
+    it('Anthropic rejects a cache point on the last block with a TTL different from autoCache, and the adapter throws first', async () => {
+      // arrange
+      const text = longText(crypto.randomUUID())
+      const body = {
+        model: anthropicModel,
+        max_tokens: 20,
+        cache_control: { type: 'ephemeral' },
+        messages: [{ role: 'user', content: [{ type: 'text', text, cache_control: { type: 'ephemeral', ttl: '1h' } }] }],
+      }
+      const llm = new Claude(anthropicModel!, { maxTokens: 20, autoCache: true, cacheTtl: { points: '1h', auto: '5m' } })
+
+      // act
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': process.env['ANTHROPIC_API_KEY']!, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const error = await llm.invoke([{ role: 'user', content: [{ type: 'text', text, cachePoint: true }] }]).then(
+        (r) => ({ resolvedWith: r.text }),
+        (e: unknown) => e,
+      )
+
+      // assert
+      expect(res.status, `raw response: ${await res.text()}`).toBe(400)
+      expect((error as Error).message, `outcome was: ${String((error as Error).message ?? JSON.stringify(error))}`).toMatch(/^Cache point on the last block conflicts with autoCache for Anthropic/)
+    })
+  })
+
+  const openaiModel = process.env['LIVE_OPENAI_MODEL']
+  const openaiSkip = needs('OPENAI_API_KEY', 'LIVE_OPENAI_MODEL')
+  describe.skipIf(openaiSkip !== null)(openaiSkip === null ? 'OpenAI prompt cache options' : `OpenAI prompt cache options (skipped: ${openaiSkip})`, () => {
+    it('accepts promptCacheRetention 24h with a promptCacheKey', async () => {
+      // arrange
+      const llm = new OpenAI(openaiModel!, { temperature: 0, promptCacheRetention: '24h', promptCacheKey: `e2e-${crypto.randomUUID()}` })
+
+      // act
+      const res = await llm.invoke(QUESTION)
+
+      // assert
+      expect(res.stopReason).toBe('end')
+    })
+  })
+
+  describe.skipIf(ollamaSkip !== null)(ollamaSkip === null ? 'Ollama keepAlive' : `Ollama keepAlive (skipped: ${ollamaSkip})`, () => {
+    const model = process.env['LIVE_OLLAMA_MODEL']!
+    type Loaded = { name: string; model: string; expires_at: string }
+    const loadedModels = async (): Promise<Loaded[]> => ((await (await fetch(`${OLLAMA_BASE}/api/ps`)).json()) as { models: Loaded[] }).models
+    const matches = (m: Loaded, name: string): boolean => [name, `${name}:latest`].includes(m.name) || [name, `${name}:latest`].includes(m.model)
+
+    it.each<[string | number, number]>([
+      [120, 120],
+      ['7m', 420],
+    ])('keepAlive %s keeps the model loaded for %i seconds', async (keepAlive, seconds) => {
+      // arrange: unload the model first, so the call loads it fresh and no earlier keep_alive carries over
+      await fetch(`${OLLAMA_BASE}/api/generate`, { method: 'POST', body: JSON.stringify({ model, keep_alive: 0 }) })
+      for (let i = 0; i < 50 && (await loadedModels()).some((m) => matches(m, model)); i++) await new Promise((r) => setTimeout(r, 200))
+      const llm = new Ollama(model, { baseUrl: OLLAMA_BASE, keepAlive, maxTokens: 20 })
+
+      // act
+      await llm.invoke(QUESTION)
+      const ended = Date.now()
+      const loaded = await loadedModels()
+
+      // assert
+      const entry = loaded.find((m) => matches(m, model))
+      expect(entry, `loaded models: ${JSON.stringify(loaded.map((m) => m.name))}`).toBeDefined()
+      const remaining = (Date.parse(entry!.expires_at) - ended) / 1000
+      expect(remaining).toBeGreaterThan(seconds - 15)
+      expect(remaining).toBeLessThan(seconds + 15)
     })
   })
 })

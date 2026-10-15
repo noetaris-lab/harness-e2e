@@ -5,7 +5,7 @@ import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { MeterProvider, type MetricData } from '@opentelemetry/sdk-metrics'
 import { Ajv } from 'ajv'
-import { createHarness, createAgent, field, required, type StepDef } from '@noetaris/harness'
+import { createHarness, createAgent, field, required, type Observer, type StepDef } from '@noetaris/harness'
 import { createOtelObserver } from '@noetaris/harness-otel'
 import { genai, type GenAIOptions } from '@noetaris/harness-otel-genai'
 import { MockClaude } from '@noetaris/harness-anthropic'
@@ -191,6 +191,26 @@ describe('call controls across packages', () => {
       expect(captured).toBe('[{"type":"text","content":"Be brief."}]')
       expect(systemSchema(JSON.parse(captured as string))).toBe(true)
       expect(uncaptured).toBeUndefined()
+    })
+  })
+
+  describe('cache writes by TTL', () => {
+
+    it('the TTL split reaches an observer unchanged through the run', async () => {
+      // arrange
+      const llm = new MockClaude(answer({ inputTokens: 100, outputTokens: 5, cacheWriteTokens: 30, cacheWriteTokensByTtl: { '5m': 10, '1h': 20 } }))
+      const responses: unknown[] = []
+      const observer: Observer = {
+        onEvent: (_ctx, type, payload) => { if (type === 'llm.response') responses.push(payload) },
+      }
+      const agent = stepAgent(llm, async (ctx) => { await ctx.llm.invoke(MESSAGES) })
+
+      // act
+      await agent.run({}, { observer })
+
+      // assert
+      expect(responses).toHaveLength(1)
+      expect((responses[0] as { tokens: unknown }).tokens).toEqual({ input: 100, output: 5, cacheWrite: 30, cacheWriteByTtl: { '5m': 10, '1h': 20 } })
     })
   })
 })
