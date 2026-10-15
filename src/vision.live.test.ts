@@ -61,7 +61,8 @@ const providers: Provider[] = [
   {
     name: 'Anthropic',
     skipReason: needs('ANTHROPIC_API_KEY', 'LIVE_ANTHROPIC_MODEL'),
-    make: () => new Claude(process.env['LIVE_ANTHROPIC_MODEL']!, { temperature: 0 }),
+    // no temperature: newer Claude models reject it
+    make: () => new Claude(process.env['LIVE_ANTHROPIC_MODEL']!),
   },
   {
     name: 'OpenAI',
