@@ -150,7 +150,7 @@ describe('call controls across packages', () => {
 
       // assert
       expect(result.signal).toBe('$error')
-      expect((result.state['$error'] as DOMException).name).toBe('TimeoutError') // as: the step rejected with the timeout's reason
+      expect(result.state['$error']).toMatchObject({ name: 'TimeoutError' }) // the step rejected with the timeout's reason
       const chat = spanNamed('chat mock')
       expect(chat.status.code).toBe(SpanStatusCode.ERROR)
       expect(chat.attributes['error.type']).toBe('TimeoutError')

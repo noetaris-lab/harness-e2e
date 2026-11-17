@@ -5,9 +5,8 @@ import {
   createHarness,
   createAgent,
   field,
-  LeaseExpiredError,
-  SessionBusyError,
   type Agent,
+  type ErrorInfo,
   type SessionStore,
 } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
@@ -196,7 +195,7 @@ async function withWorld(
   }
 }
 
-const isBusy = (o: RunOutcome): boolean => o.signal === '$error' && o.state['$error'] instanceof SessionBusyError
+const isBusy = (o: RunOutcome): boolean => o.signal === '$error' && (o.state['$error'] as ErrorInfo | null)?.name === 'SessionBusyError'
 
 /** Run until the session is no longer busy (the owner's claim expired); fails after 5 s. */
 async function runWhenFree(agent: Agent, sessionId: string, requestId: string): Promise<RunOutcome> {
@@ -222,7 +221,7 @@ async function crashInCAndFailover(pair: Pair, w: World, pending: PromiseLike<un
 }
 
 const leaseLostCause = (o: RunOutcome): string | undefined =>
-  ((o.state['$error'] as LeaseExpiredError).cause as Error | undefined)?.name // as: the run settled with a LeaseExpiredError, checked first
+  (o.state['$error'] as ErrorInfo).cause?.name // as: the run settled with a LeaseExpiredError in $error, checked first
 
 // -----------------------------------------------------------------------
 // Tests
@@ -261,7 +260,7 @@ describe('Fencing a stale owner', () => {
 
       // assert
       expect(outcome.signal).toBe('$error')
-      expect(outcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      expect(outcome.state['$error']).toMatchObject({ name: 'LeaseExpiredError' })
       expect(leaseLostCause(outcome)).toBe('LeaseLostError')
       const last = await pair.b.load(AGENT_ID, pair.sid)
       expect(last?.phase).toBe('completed')
@@ -289,7 +288,7 @@ describe('Fencing a stale owner', () => {
       expect(continued.signal).toBe('done')
       expect(continued.state['log']).toEqual(['a', 'b', 'c'])
       expect(outcome.signal).toBe('$error')
-      expect(outcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      expect(outcome.state['$error']).toMatchObject({ name: 'LeaseExpiredError' })
       // the claim extension at the boundary comes before the checkpoint save, and the store refuses it
       expect(leaseLostCause(outcome)).toBe('LeaseNotFoundError')
       expect(w.counts).toEqual({ a: 1, b: 2, c: 1 })
@@ -370,7 +369,7 @@ describe('A run without checkpoints keeps the claim', () => {
       // assert
       expect(continued.signal).toBe('done')
       expect(outcome.signal).toBe('$error')
-      expect(outcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      expect(outcome.state['$error']).toMatchObject({ name: 'LeaseExpiredError' })
       expect((await pair.b.load(AGENT_ID, pair.sid))?.phase).toBe('completed')
     })
   })

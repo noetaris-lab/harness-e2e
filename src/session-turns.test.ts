@@ -7,8 +7,6 @@ import {
   createHarness,
   createAgent,
   field,
-  SessionPendingInterruptError,
-  SessionBusyError,
   type Agent,
   type SessionStore,
 } from '@noetaris/harness'
@@ -158,7 +156,7 @@ describe('Store-side pending interrupt check across instances', () => {
 
       // assert
       expect(rejected.signal).toBe('$error')
-      expect(rejected.state['$error']).toBeInstanceOf(SessionPendingInterruptError)
+      expect(rejected.state['$error']).toMatchObject({ name: 'SessionPendingInterruptError' })
       expect(calls.count).toBe(1)
       expect(await historyLength(pair.b, pair.sid)).toBe(rowsBefore)
 
@@ -253,7 +251,7 @@ describe('Turns on a session across instances', () => {
           .on('done').end(),
       ), {})
       const first = await make(pair.a).run({}, { sessionId: pair.sid })
-      expect(first.state['$error']).toBeInstanceOf(Error)
+      expect(first.state['$error']).toMatchObject({ name: 'Error' })
       fail = false
 
       // act
@@ -294,7 +292,7 @@ describe('Concurrent duplicates with claims', () => {
 
       // assert
       expect(duplicate.signal).toBe('$error')
-      expect(duplicate.state['$error']).toBeInstanceOf(SessionBusyError)
+      expect(duplicate.state['$error']).toMatchObject({ name: 'SessionBusyError' })
       expect(firstOutcome.signal).toBe('done')
       expect(retry.signal).toBe('done')
       expect(retry.state).toEqual(firstOutcome.state)

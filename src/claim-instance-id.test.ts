@@ -5,8 +5,7 @@ import {
   createHarness,
   createAgent,
   field,
-  LeaseExpiredError,
-  SessionBusyError,
+  type SessionBusyError,
   type Agent,
   type SessionStore,
 } from '@noetaris/harness'
@@ -267,7 +266,7 @@ describe('The claim record names the instance that holds the session', () => {
       expect(before?.instanceId).toBe('instance-a')
       expect(after?.instanceId).toBe('instance-b')
       expect(staleOutcome.signal).toBe('$error')
-      expect(staleOutcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      expect(staleOutcome.state['$error']).toMatchObject({ name: 'LeaseExpiredError' })
       // the stale owner's release does not touch the new holder's claim
       expect(afterStaleEnded?.instanceId).toBe('instance-b')
       expect(takeoverOutcome.signal).toBe('done')
@@ -323,11 +322,12 @@ describe('The claim record names the instance that holds the session', () => {
 
 describe('A refused claim says how long the holder\'s claim still lives', () => {
 
-  /** The `SessionBusyError` a refused run resolved with. */
-  function busyError(outcome: { signal: string | null; state: Record<string, unknown> }): SessionBusyError {
+  /** The plain copy of the `SessionBusyError` a refused run resolved with: the same fields. */
+  function busyError(outcome: { signal: string | null; state: Record<string, unknown> }): Pick<SessionBusyError, 'name' | 'sessionId' | 'retryAfter'> {
     expect(outcome.signal).toBe('$error')
-    expect(outcome.state['$error']).toBeInstanceOf(SessionBusyError)
-    return outcome.state['$error'] as SessionBusyError
+    expect(outcome.state['$error']).toMatchObject({ name: 'SessionBusyError' })
+    // as: checked by name on the line above
+    return outcome.state['$error'] as Pick<SessionBusyError, 'name' | 'sessionId' | 'retryAfter'>
   }
 
   it.each(backends)('retryAfter is within the TTL of the holder, and the session runs again once the holder is done ($name)', async (backend) => {
