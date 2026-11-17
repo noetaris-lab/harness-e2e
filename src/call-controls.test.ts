@@ -20,7 +20,7 @@ import { PullMetricReader, spanFinder } from './otel-support.js'
 const exporter = new InMemorySpanExporter()
 const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
 const tracer = provider.getTracer('@noetaris/e2e')
-const { spanNamed } = spanFinder(exporter)
+const { spanNamed, parentOf } = spanFinder(exporter)
 
 const answer = (usage: LLMResponse['usage'] = { inputTokens: 3, outputTokens: 2 }): LLMResponse =>
   ({ text: 'ok', toolCalls: [], stopReason: 'end', usage })
@@ -79,17 +79,26 @@ describe('call controls across packages', () => {
       const agent = stepAgent(llm, async (ctx) => { await ctx.llm.invoke(MESSAGES, { signal: ctx.signal }) })
 
       // act
-      const handle = agent.run({}, {})
+      const handle = agent.run({}, { observer: withGenai() })
       await vi.waitFor(() => expect(llm.lastOptions.signal).toBeDefined())
       handle.stop()
       const result = await handle
 
-      // assert
-      expect(result.signal).toBe('$error')
-      const error = result.state['$error'] as DOMException // as: the step rejected with the signal's reason
-      expect(error).toBeInstanceOf(DOMException)
-      expect(error.name).toBe('AbortError')
+      // assert: a stop, not an error; only the model call itself reports the abort
+      expect(result.signal).toBeNull()
+      expect(result.state['$error']).toBeNull()
+      expect(result.state['done']).toBe(false)
       expect(llm.lastOptions.signal?.aborted).toBe(true)
+      const step = spanNamed('harness.step work')
+      expect(step.attributes['harness.step.outcome']).toBe('stopped')
+      expect(step.attributes['harness.step.next.kind']).toBe('pause')
+      expect(step.status.code).not.toBe(SpanStatusCode.ERROR)
+      const run = parentOf(step)!
+      expect(run.attributes['harness.run.signal']).toBe('$stopped')
+      expect(run.status.code).not.toBe(SpanStatusCode.ERROR)
+      const chat = spanNamed('chat mock')
+      expect(chat.status.code).toBe(SpanStatusCode.ERROR)
+      expect(chat.attributes['error.type']).toBe('AbortError')
     })
 
     it('a step that does not forward ctx.signal finishes its call and stops at the step boundary', async () => {
