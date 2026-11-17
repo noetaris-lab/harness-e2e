@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createHarness, createAgent, field, required } from '@noetaris/harness'
 import { InMemorySessionStore } from '@noetaris/harness-store'
-import { MCPClient, MCPManager } from '@noetaris/harness-mcp'
+import { MCPClient, MCPManager, MCPToolNotFoundError } from '@noetaris/harness-mcp'
 import { MockClaude } from './mock-claude.js'
 
 // -----------------------------------------------------------------------
@@ -197,6 +197,126 @@ describe('MCPScenario', () => {
 
       // assert
       expect(attempt).toThrow(/not connected|closed|disconnected/i)
+    })
+
+  })
+
+  // -----------------------------------------------------------------------
+  // Two servers with a tool of the same bare name: the manager executes the
+  // model's tool calls by the full name
+  // -----------------------------------------------------------------------
+
+  describe('Tool calls through MCPManager with two servers', () => {
+
+    type ToolCall = { id: string; name: string; input: unknown }
+    type ManagerCtx = { llm: MockClaude; mcp: MCPManager }
+
+    let alpha: MCPClient
+    let beta: MCPClient
+    let manager: MCPManager
+    let mockClaude: MockClaude
+    let agentResult: { signal: string; state: Record<string, unknown> }
+
+    beforeAll(async () => {
+      const fixtureAbsPath = fileURLToPath(new URL('../fixtures/echo-server.js', import.meta.url))
+      alpha = await MCPClient.fromStdio({ command: 'node', args: [fixtureAbsPath, 'from-alpha'], prefix: 'alpha' })
+      beta = await MCPClient.fromStdio({ command: 'node', args: [fixtureAbsPath, 'from-beta'], prefix: 'beta' })
+      manager = new MCPManager([alpha, beta])
+
+      const [alphaTool, betaTool] = manager.tools()
+
+      // The model answers with one call per server, by the names it was given
+      mockClaude = new MockClaude([
+        {
+          toolCalls: [
+            { id: 'tc-alpha', name: alphaTool!.name, input: { message: 'hello' } },
+            { id: 'tc-beta', name: betaTool!.name, input: { message: 'hello' } },
+          ],
+          stopReason: 'tool_use',
+          text: null,
+        },
+        { toolCalls: [], stopReason: 'end', text: 'done' },
+      ])
+
+      const schema = {
+        toolResults: field<string[]>({ default: () => [] }),
+      }
+
+      const h = createHarness<ManagerCtx>()(schema)
+        .provide('llm', required())
+        .provide('mcp', required())
+        .store({ session: new InMemorySessionStore() })
+        .loop((loop) => {
+          loop.start().step('call-tools', {
+            run: async (_state, ctx) => {
+              const tools = ctx.mcp.tools()
+              const response = await ctx.llm.invoke([], { tools })
+              const toolCalls = response.toolCalls as ToolCall[] // as: toolCalls is unknown[]; MockClaude guarantees the ToolCall shape
+              const toolMessages = await Promise.all(toolCalls.map(async (toolCall) => {
+                const result = await ctx.mcp.callTool({
+                  name: toolCall.name,
+                  arguments: toolCall.input as Record<string, unknown>, // as: ToolCall.input is unknown; echo expects a string-keyed record
+                })
+                return { role: 'tool' as const, toolCallId: toolCall.id, content: result.content[0]?.text ?? '' }
+              }))
+              await ctx.llm.invoke(toolMessages, { tools })
+              return { toolResults: toolMessages.map(m => m.content) }
+            },
+            route: () => 'done',
+          }).on('done').end()
+        })
+
+      const agent = createAgent('e2e-mcp-manager-call-tool', h, { llm: mockClaude, mcp: manager })
+
+      agentResult = await agent.run({}, {}) as { signal: string; state: Record<string, unknown> } // as: RunOutcome<S> is generic; cast to concrete shape for assertion access
+    })
+
+    afterAll(async () => {
+      await alpha.disconnect()
+      await beta.disconnect()
+    })
+
+    it('lists the echo tool of each server under its own full name', () => {
+      // arrange — manager established in beforeAll
+
+      // act
+      const names = manager.tools().map(t => t.name)
+
+      // assert
+      expect(names).toHaveLength(2)
+      expect(new Set(names).size).toBe(2)
+      expect(names.every(n => n.startsWith('alpha') || n.startsWith('beta'))).toBe(true)
+    })
+
+    it('executes each tool call of the model on the server that owns the full name', () => {
+      // arrange — agentResult captured in beforeAll
+
+      // act
+      const { signal, state } = agentResult
+
+      // assert
+      expect(signal).toBe('done')
+      expect(state['toolResults']).toEqual(['from-alpha:hello', 'from-beta:hello'])
+    })
+
+    it('gives the model one tool-result message per tool call', () => {
+      // arrange — same mockClaude from beforeAll
+
+      // act
+      const ids = mockClaude.lastMessages.flatMap(m => (m.role === 'tool' && 'toolCallId' in m ? [m.toolCallId] : []))
+
+      // assert
+      expect(ids).toEqual(['tc-alpha', 'tc-beta'])
+    })
+
+    it('rejects a bare name that both servers have', async () => {
+      // arrange — manager established in beforeAll
+
+      // act
+      const attempt = manager.callTool({ name: 'echo', arguments: { message: 'hello' } })
+
+      // assert
+      await expect(attempt).rejects.toBeInstanceOf(MCPToolNotFoundError)
     })
 
   })
