@@ -270,7 +270,7 @@ describe('Fencing a stale owner', () => {
     })
   })
 
-  it.each(backends)("a stale owner's checkpoint save is fenced by the store before it runs another step ($name)", async (backend) => {
+  it.each(backends)("a stale owner is stopped by the store at its next step boundary, before it saves or runs another step ($name)", async (backend) => {
     await withWorld(backend, ['a', 'b', 'c'], async (pair, w, pending) => {
       // arrange
       const held = w.hold('a', 'b')
@@ -290,7 +290,8 @@ describe('Fencing a stale owner', () => {
       expect(continued.state['log']).toEqual(['a', 'b', 'c'])
       expect(outcome.signal).toBe('$error')
       expect(outcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
-      expect(leaseLostCause(outcome)).toBe('LeaseLostError')
+      // the claim extension at the boundary comes before the checkpoint save, and the store refuses it
+      expect(leaseLostCause(outcome)).toBe('LeaseNotFoundError')
       expect(w.counts).toEqual({ a: 1, b: 2, c: 1 })
       const last = await pair.b.load(AGENT_ID, pair.sid)
       expect(last?.phase).toBe('completed')
@@ -321,6 +322,56 @@ describe('Checkpoints keep the claim', () => {
       // each step takes 150 ms; from the second on, the other instance tries to take the session
       await sleep(150)
       if (instance === 'a' && step !== 'a') await probe!()
+    })
+  })
+})
+
+describe('A run without checkpoints keeps the claim', () => {
+
+  it.each(backends)('a run longer than its claim TTL ends done and no other instance takes the session meanwhile ($name)', async (backend) => {
+    const probes: RunOutcome[] = []
+    let probe: (() => Promise<void>) | undefined
+    await withWorld(backend, ['a', 'b', 'c', 'd'], async (pair, w) => {
+      // arrange
+      probe = async () => { probes.push(await w.b.run({}, { sessionId: pair.sid, checkpoint: 'off' })) }
+
+      // act
+      const outcome = await w.a.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 1_000 }, checkpoint: 'off' })
+
+      // assert
+      expect(outcome.signal).toBe('done')
+      expect(outcome.state['log']).toEqual(['a', 'b', 'c', 'd'])
+      expect(probes).toHaveLength(3)
+      expect(probes.every(isBusy)).toBe(true)
+      expect(w.counts).toEqual({ a: 1, b: 1, c: 1, d: 1 })
+      // one stored row: the run saved no checkpoint on the way
+      expect(await pair.b.load(AGENT_ID, pair.sid)).toMatchObject({ phase: 'completed', version: 0 })
+    }, async (instance, step) => {
+      // each step takes 400 ms, well under the 1 s TTL; the four together take well over it.
+      // From the second step on, the other instance tries to take the session
+      await sleep(400)
+      if (instance === 'a' && step !== 'a') await probe!()
+    })
+  })
+
+  it.each(backends)('a step longer than the claim TTL still loses the session to another instance ($name)', async (backend) => {
+    await withWorld(backend, ['a', 'b'], async (pair, w, pending) => {
+      // arrange
+      const held = w.hold('a', 'a')
+      const stale = w.a.run({}, { sessionId: pair.sid, requestId: 'r1', claimOptions: { ttlMs: 300 }, checkpoint: 'off' })
+      pending.push(stale)
+      await held.entered
+
+      // act
+      const continued = await runWhenFree(w.b, pair.sid, 'r1')
+      held.release()
+      const outcome = await stale
+
+      // assert
+      expect(continued.signal).toBe('done')
+      expect(outcome.signal).toBe('$error')
+      expect(outcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      expect((await pair.b.load(AGENT_ID, pair.sid))?.phase).toBe('completed')
     })
   })
 })
