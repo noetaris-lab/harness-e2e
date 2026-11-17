@@ -7,6 +7,7 @@ import {
   field,
   type Agent,
   type ErrorInfo,
+  type RunOutcome,
   type SessionStore,
 } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
@@ -43,8 +44,6 @@ async function startRedis(): Promise<string | undefined> {
 }
 
 const [pgUrl, redisUrl] = await Promise.all([startPostgres(), startRedis()])
-
-type RunOutcome = Awaited<ReturnType<Agent['run']>>
 
 const AGENT_ID = 'checkpoint-e2e'
 

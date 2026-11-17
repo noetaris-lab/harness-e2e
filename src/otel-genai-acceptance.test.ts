@@ -5,7 +5,7 @@ import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node'
 import { InMemorySpanExporter, SimpleSpanProcessor, SamplingDecision, type Sampler } from '@opentelemetry/sdk-trace-base'
 import { MeterProvider, DataPointType, type MetricData } from '@opentelemetry/sdk-metrics'
 import { Ajv } from 'ajv'
-import { createHarness, createAgent, field, required, type StepDef } from '@noetaris/harness'
+import { createHarness, createAgent, field, required, UnknownSignalError, type StepDef } from '@noetaris/harness'
 import { createOtelObserver, type OtelExtension } from '@noetaris/harness-otel'
 import { genai, type GenAIOptions } from '@noetaris/harness-otel-genai'
 import { MockClaude } from '@noetaris/harness-anthropic'
@@ -227,7 +227,7 @@ describe('GenAI extension acceptance', () => {
 
       // assert
       if (path === 'throw') expect(outcome).toBe('$error')
-      else expect((outcome as Error).constructor.name).toBe('UnknownSignalError') // as: the run rejected with the loop's error
+      else expect(outcome).toBeInstanceOf(UnknownSignalError)
       const root = spanNamed('invoke_agent main')
       expect(root.status.code).toBe(SpanStatusCode.ERROR)
       expect(root.attributes['error.type']).toBe(errorType)

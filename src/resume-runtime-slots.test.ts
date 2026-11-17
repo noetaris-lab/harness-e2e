@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { createHarness, createAgent, field, runtime, type Agent, type SessionStore } from '@noetaris/harness'
+import { createHarness, createAgent, field, runtime, MissingRuntimeSlotError, type Agent, type SessionStore } from '@noetaris/harness'
 import { LocalFileSessionStore } from '@noetaris/harness-store'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
@@ -146,7 +146,8 @@ describe('Runtime slots on a resume in another instance', () => {
       try { b.resume('one', pair.sid, 'q1') } catch (err) { thrown = err }
 
       // assert
-      expect((thrown as Error | undefined)?.name).toBe('MissingRuntimeSlotError')
+      expect(thrown).toBeInstanceOf(MissingRuntimeSlotError)
+      expect((thrown as MissingRuntimeSlotError).key).toBe('model') // as: checked on the line above
       expect(await b.status(pair.sid)).toMatchObject({ phase: 'paused' })
       const resumed = await b.resume('one', pair.sid, 'q1', { model: model('b') })
       expect(resumed.state['messages']).toEqual(['b:one'])
