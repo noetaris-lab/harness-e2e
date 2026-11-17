@@ -177,4 +177,48 @@ describe('Listeners and events on a resumed run', () => {
       expect(calls).toEqual(AFTER_Q1)
     })
   })
+
+  it.each(backends)('an events callback that throws on agent.resume() does not stop the resumed run ($name)', async (backend) => {
+    await withPair(backend, async (pair) => {
+      // arrange: instance A pauses on q1; instance B answers with callbacks that throw
+      await makeAgent(pair.a).run({}, { sessionId: pair.sid })
+      const b = makeAgent(pair.b)
+      const reports: string[] = []
+      const failing = {
+        events: {
+          onBeforeStep: () => { throw new Error('before failed') },
+          onAfterStep: () => { throw new Error('after failed') },
+          onInterrupt: () => { throw new Error('interrupt failed') },
+          onComplete: () => { throw new Error('complete failed') },
+        },
+        onObserverError: (error: unknown, ctx: { hookName: string }) => { reports.push(`${ctx.hookName}:${(error as Error).message}`) }, // as: the callbacks above throw Errors
+      }
+
+      // act: both questions are answered on instance B
+      const second = b.resume('one', pair.sid, 'q1', failing)
+      const afterQ1 = await second
+      const rowAfterQ1 = await pair.a.load('listeners', pair.sid)
+      const third = await second.resume('two', 'q2')
+
+      // assert: each run settles as without the callbacks, the row follows, every throw is reported
+      expect(afterQ1.signal).toBe('$interrupt')
+      expect(rowAfterQ1).toMatchObject({ phase: 'paused', step: 'ask2', signal: '$interrupt' })
+      expect(third.signal).toBe('done')
+      expect(third.state['log']).toEqual(['ask', 'work', 'ask2', 'work2', 'after'])
+      expect(third.state['$error']).toBeNull()
+      const row = await pair.a.load('listeners', pair.sid)
+      expect(row).toMatchObject({ phase: 'completed', signal: 'done' })
+      expect(row?.finalState['log']).toEqual(['ask', 'work', 'ask2', 'work2', 'after'])
+      expect(await makeAgent(pair.a).status(pair.sid)).toMatchObject({ phase: 'completed' })
+      expect(reports).toEqual([
+        'events.onBeforeStep:before failed', 'events.onAfterStep:after failed',
+        'events.onBeforeStep:before failed', 'events.onAfterStep:after failed',
+        'events.onBeforeStep:before failed', 'events.onInterrupt:interrupt failed',
+        'events.onBeforeStep:before failed', 'events.onAfterStep:after failed',
+        'events.onBeforeStep:before failed', 'events.onAfterStep:after failed',
+        'events.onBeforeStep:before failed', 'events.onAfterStep:after failed',
+        'events.onComplete:complete failed',
+      ])
+    })
+  })
 })
