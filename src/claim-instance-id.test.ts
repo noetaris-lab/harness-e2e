@@ -10,11 +10,14 @@ import {
   type SessionStore,
 } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
+import { RedisSessionStore } from '@noetaris/harness-store-redis'
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
+import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis'
 import { Pool } from 'pg'
+import { Redis } from 'ioredis'
 
 // -----------------------------------------------------------------------
-// Backends — a throwaway Testcontainer, or PG_URL; without either the backend's cases skip.
+// Backends — throwaway Testcontainers, or PG_URL / REDIS_URL; without either a backend's cases skip.
 // A backend says how to read the claim record of a session straight from its database.
 // -----------------------------------------------------------------------
 
@@ -29,7 +32,18 @@ async function startPostgres(): Promise<string | undefined> {
   }
 }
 
-const [pgUrl] = await Promise.all([startPostgres()])
+let redisContainer: StartedRedisContainer | undefined
+async function startRedis(): Promise<string | undefined> {
+  if (process.env.REDIS_URL !== undefined) return process.env.REDIS_URL
+  try {
+    redisContainer = await new RedisContainer('redis:7-alpine').start()
+    return redisContainer.getConnectionUrl()
+  } catch {
+    return undefined
+  }
+}
+
+const [pgUrl, redisUrl] = await Promise.all([startPostgres(), startRedis()])
 
 const AGENT_ID = 'claim-holder-e2e'
 
@@ -48,7 +62,7 @@ interface Pair {
   readonly b: SessionStore
   /** The session's claim as the backend stores it; `null` when the session is not claimed. */
   claimRecord(): Promise<ClaimRecord | null>
-  /** Expire the session's claim in the backend without removing its record. */
+  /** End the session's claim in the backend, so that the next claim succeeds. */
   expireClaim(): Promise<void>
   close(): Promise<void>
 }
@@ -88,10 +102,40 @@ const postgres: Backend = {
   },
 }
 
-const backends = [postgres].filter((b) => !b.skip)
+// as: the linked store resolves its own ioredis copy, whose class types do not match this one's
+type RedisClient = ConstructorParameters<typeof RedisSessionStore>[0]['client']
+
+const redis: Backend = {
+  name: 'redis',
+  skip: redisUrl === undefined,
+  async open() {
+    const clientA = new Redis(redisUrl!)
+    const clientB = new Redis(redisUrl!)
+    const sid = randomUUID()
+    const claimKey = `harness:{${AGENT_ID}:${sid}}:claims`
+    return {
+      sid,
+      a: new RedisSessionStore({ client: clientA as unknown as RedisClient }),
+      b: new RedisSessionStore({ client: clientB as unknown as RedisClient }),
+      claimRecord: async () => {
+        const value = await clientB.get(claimKey)
+        if (value === null) return null
+        // as: JSON.parse returns any; the claim key holds the store's JSON claim record
+        const record = JSON.parse(value) as { instanceId?: string; expiresAt: number }
+        return { instanceId: record.instanceId ?? null, expiresAt: record.expiresAt }
+      },
+      // an expired claim key is a missing key
+      expireClaim: async () => { await clientB.del(claimKey) },
+      close: async () => { clientA.disconnect(); clientB.disconnect() },
+    }
+  },
+}
+
+const backends = [postgres, redis].filter((b) => !b.skip)
 
 afterAll(async () => {
   await pgContainer?.stop()
+  await redisContainer?.stop()
 })
 
 // -----------------------------------------------------------------------
