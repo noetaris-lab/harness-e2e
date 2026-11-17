@@ -1,0 +1,277 @@
+import { describe, it, expect, afterAll } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  createHarness,
+  createAgent,
+  field,
+  LeaseExpiredError,
+  type Agent,
+  type SessionStore,
+} from '@noetaris/harness'
+import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
+import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
+import { Pool } from 'pg'
+
+// -----------------------------------------------------------------------
+// Backends — a throwaway Testcontainer, or PG_URL; without either the backend's cases skip.
+// A backend says how to read the claim record of a session straight from its database.
+// -----------------------------------------------------------------------
+
+let pgContainer: StartedPostgreSqlContainer | undefined
+async function startPostgres(): Promise<string | undefined> {
+  if (process.env.PG_URL !== undefined) return process.env.PG_URL
+  try {
+    pgContainer = await new PostgreSqlContainer('postgres:16-alpine').start()
+    return pgContainer.getConnectionUri()
+  } catch {
+    return undefined
+  }
+}
+
+const [pgUrl] = await Promise.all([startPostgres()])
+
+const AGENT_ID = 'claim-holder-e2e'
+
+/** What the backend holds for a claimed session. */
+interface ClaimRecord {
+  /** The recorded holder; `null` when the claim names none. */
+  readonly instanceId: string | null
+  readonly expiresAt: number
+}
+
+/** Two store objects on one backend stand for two processes. */
+interface Pair {
+  /** A session id no other test uses. */
+  readonly sid: string
+  readonly a: SessionStore
+  readonly b: SessionStore
+  /** The session's claim as the backend stores it; `null` when the session is not claimed. */
+  claimRecord(): Promise<ClaimRecord | null>
+  /** Expire the session's claim in the backend without removing its record. */
+  expireClaim(): Promise<void>
+  close(): Promise<void>
+}
+interface Backend {
+  readonly name: string
+  readonly skip: boolean
+  open(): Promise<Pair>
+}
+
+const postgres: Backend = {
+  name: 'postgres',
+  skip: pgUrl === undefined,
+  async open() {
+    const poolA = new Pool({ connectionString: pgUrl })
+    const poolB = new Pool({ connectionString: pgUrl })
+    const a = new PostgresSessionStore({ pool: poolA })
+    await a.migrate()
+    const sid = randomUUID()
+    return {
+      sid,
+      a,
+      b: new PostgresSessionStore({ pool: poolB }),
+      claimRecord: async () => {
+        const res = await poolB.query(
+          'SELECT instance_id, expires_at FROM session_claims WHERE agent_id = $1 AND session_id = $2',
+          [AGENT_ID, sid],
+        )
+        // as: pg types rows as any[]; these are the selected session_claims columns (BIGINT comes back as a string)
+        const row = res.rows[0] as { instance_id: string | null; expires_at: string } | undefined
+        return row === undefined ? null : { instanceId: row.instance_id, expiresAt: Number(row.expires_at) }
+      },
+      expireClaim: async () => {
+        await poolB.query('UPDATE session_claims SET expires_at = 0 WHERE agent_id = $1 AND session_id = $2', [AGENT_ID, sid])
+      },
+      close: async () => { await poolA.end(); await poolB.end() },
+    }
+  },
+}
+
+const backends = [postgres].filter((b) => !b.skip)
+
+afterAll(async () => {
+  await pgContainer?.stop()
+})
+
+// -----------------------------------------------------------------------
+// Agents — the same agent id on both instances, two steps `first` then `second`.
+// -----------------------------------------------------------------------
+
+const schema = { log: field<string[]>({ default: () => [], reduce: (x, y) => [...x, ...y] }) }
+
+type Step = 'first' | 'second'
+
+interface Hold {
+  /** Resolves once the step is waiting on this hold. */
+  readonly entered: Promise<void>
+  release(): void
+}
+
+interface Instance {
+  readonly agent: Agent
+  /** Make this instance wait in `step` until released. */
+  hold(step: Step): Hold
+  releaseAll(): void
+}
+
+/** One process: an agent on `store`, created with `instanceId` when one is given. */
+function instance(store: SessionStore, instanceId?: string): Instance {
+  const holds = new Map<Step, { enter: () => void; gate: Promise<void>; release: () => void }>()
+  const run = (name: Step) => async () => {
+    const held = holds.get(name)
+    if (held !== undefined) { held.enter(); await held.gate }
+    return { log: [name] }
+  }
+  const harness = createHarness()(schema).store({ session: store }).loop((l) => {
+    l.start().step('first', { run: run('first'), route: () => 'next' }).on('next').to('second')
+    l.step('second', { run: run('second'), route: () => 'done' }).on('done').end()
+  })
+  return {
+    agent: createAgent(AGENT_ID, harness, {}, instanceId === undefined ? {} : { instanceId }),
+    hold(step) {
+      let enter!: () => void
+      const entered = new Promise<void>((r) => { enter = r })
+      let release!: () => void
+      const gate = new Promise<void>((r) => { release = r })
+      holds.set(step, { enter, gate, release })
+      return { entered, release }
+    },
+    releaseAll() {
+      for (const h of holds.values()) h.release()
+    },
+  }
+}
+
+/** Open a pair, build instance A (with `idA`) and B (with `idB`), and clean up whatever the test left held. */
+async function withInstances(
+  backend: Backend,
+  ids: { readonly a?: string; readonly b?: string },
+  fn: (pair: Pair, a: Instance, b: Instance, pending: PromiseLike<unknown>[]) => Promise<void>,
+): Promise<void> {
+  const pair = await backend.open()
+  const a = instance(pair.a, ids.a)
+  const b = instance(pair.b, ids.b)
+  const pending: PromiseLike<unknown>[] = []
+  try {
+    await fn(pair, a, b, pending)
+  } finally {
+    a.releaseAll()
+    b.releaseAll()
+    await Promise.allSettled(pending)
+    await pair.close()
+  }
+}
+
+// -----------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------
+
+describe('The claim record names the instance that holds the session', () => {
+
+  it.each(backends)('names the running instance, keeps it when the claim is extended at a step boundary, and is gone after the run ($name)', async (backend) => {
+    await withInstances(backend, { a: 'instance-a', b: 'instance-b' }, async (pair, a, _b, pending) => {
+      // arrange
+      const inFirst = a.hold('first')
+      const inSecond = a.hold('second')
+
+      // act
+      const running = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(running)
+      await inFirst.entered
+      const claimed = await pair.claimRecord()
+      await sleep(20)
+      inFirst.release()
+      await inSecond.entered
+      const extended = await pair.claimRecord()
+      inSecond.release()
+      const outcome = await running
+
+      // assert
+      expect(claimed?.instanceId).toBe('instance-a')
+      expect(extended?.instanceId).toBe('instance-a')
+      expect(extended!.expiresAt).toBeGreaterThan(claimed!.expiresAt)
+      expect(outcome.signal).toBe('done')
+      expect(await pair.claimRecord()).toBeNull()
+    })
+  })
+
+  it.each(backends)('names the second instance once it has taken over an expired claim ($name)', async (backend) => {
+    await withInstances(backend, { a: 'instance-a', b: 'instance-b' }, async (pair, a, b, pending) => {
+      // arrange
+      const staleHold = a.hold('first')
+      const stale = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(stale)
+      await staleHold.entered
+      const before = await pair.claimRecord()
+      await pair.expireClaim()
+
+      // act
+      const takeoverHold = b.hold('first')
+      const takeover = b.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(takeover)
+      await takeoverHold.entered
+      const after = await pair.claimRecord()
+      staleHold.release()
+      const staleOutcome = await stale
+      const afterStaleEnded = await pair.claimRecord()
+      takeoverHold.release()
+      const takeoverOutcome = await takeover
+
+      // assert
+      expect(before?.instanceId).toBe('instance-a')
+      expect(after?.instanceId).toBe('instance-b')
+      expect(staleOutcome.signal).toBe('$error')
+      expect(staleOutcome.state['$error']).toBeInstanceOf(LeaseExpiredError)
+      // the stale owner's release does not touch the new holder's claim
+      expect(afterStaleEnded?.instanceId).toBe('instance-b')
+      expect(takeoverOutcome.signal).toBe('done')
+      expect(await pair.claimRecord()).toBeNull()
+    })
+  })
+
+  it.each(backends)('names no instance when the agent was created without an instance id ($name)', async (backend) => {
+    await withInstances(backend, {}, async (pair, a, _b, pending) => {
+      // arrange
+      const inFirst = a.hold('first')
+      const inSecond = a.hold('second')
+
+      // act
+      const running = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(running)
+      await inFirst.entered
+      const claimed = await pair.claimRecord()
+      inFirst.release()
+      await inSecond.entered
+      const extended = await pair.claimRecord()
+      inSecond.release()
+      const outcome = await running
+
+      // assert
+      expect(claimed).toMatchObject({ instanceId: null })
+      expect(extended).toMatchObject({ instanceId: null })
+      expect(outcome.signal).toBe('done')
+    })
+  })
+
+  it.each(backends)('drops the old holder when an agent without an instance id takes over an expired claim ($name)', async (backend) => {
+    await withInstances(backend, { a: 'instance-a' }, async (pair, a, b, pending) => {
+      // arrange
+      const staleHold = a.hold('first')
+      const stale = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(stale)
+      await staleHold.entered
+      await pair.expireClaim()
+
+      // act
+      const takeoverHold = b.hold('first')
+      const takeover = b.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 30_000 }, checkpoint: 'off' })
+      pending.push(takeover)
+      await takeoverHold.entered
+      const after = await pair.claimRecord()
+
+      // assert
+      expect(after).toMatchObject({ instanceId: null })
+    })
+  })
+})
