@@ -6,6 +6,7 @@ import {
   createAgent,
   field,
   LeaseExpiredError,
+  SessionBusyError,
   type Agent,
   type SessionStore,
 } from '@noetaris/harness'
@@ -317,5 +318,137 @@ describe('The claim record names the instance that holds the session', () => {
       // assert
       expect(after).toMatchObject({ instanceId: null })
     })
+  })
+})
+
+describe('A refused claim says how long the holder\'s claim still lives', () => {
+
+  /** The `SessionBusyError` a refused run resolved with. */
+  function busyError(outcome: { signal: string | null; state: Record<string, unknown> }): SessionBusyError {
+    expect(outcome.signal).toBe('$error')
+    expect(outcome.state['$error']).toBeInstanceOf(SessionBusyError)
+    return outcome.state['$error'] as SessionBusyError
+  }
+
+  it.each(backends)('retryAfter is within the TTL of the holder, and the session runs again once the holder is done ($name)', async (backend) => {
+    await withInstances(backend, { a: 'instance-a', b: 'instance-b' }, async (pair, a, b, pending) => {
+      // arrange
+      const inFirst = a.hold('first')
+      const running = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 20_000 }, checkpoint: 'off' })
+      pending.push(running)
+      await inFirst.entered
+
+      // act: the refused instance asks with a longer TTL of its own
+      const refused = await b.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 120_000 }, checkpoint: 'off' })
+      const holderAfterRefusal = await pair.claimRecord()
+      inFirst.release()
+      await running
+      const retried = await b.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 120_000 }, checkpoint: 'off' })
+
+      // assert
+      const error = busyError(refused)
+      expect(error.sessionId).toBe(pair.sid)
+      expect(typeof error.retryAfter).toBe('number')
+      expect(error.retryAfter).toBeGreaterThan(0)
+      expect(error.retryAfter).toBeLessThanOrEqual(20_000)
+      // the lookup left the holder's claim alone
+      expect(holderAfterRefusal?.instanceId).toBe('instance-a')
+      expect(retried.signal).toBe('done')
+    })
+  })
+
+  it.each(backends)('retryAfter grows again when the holder extends its claim at a step boundary ($name)', async (backend) => {
+    await withInstances(backend, { a: 'instance-a', b: 'instance-b' }, async (pair, a, b, pending) => {
+      // arrange
+      const inFirst = a.hold('first')
+      const inSecond = a.hold('second')
+      const running = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 10_000 }, checkpoint: 'off' })
+      pending.push(running)
+      await inFirst.entered
+      await sleep(1_000)
+
+      // act
+      const beforeExtension = busyError(await b.agent.run({}, { sessionId: pair.sid, checkpoint: 'off' }))
+      inFirst.release()
+      await inSecond.entered
+      const afterExtension = busyError(await b.agent.run({}, { sessionId: pair.sid, checkpoint: 'off' }))
+
+      // assert
+      expect(beforeExtension.retryAfter).toBeGreaterThan(0)
+      // about 9 000 after the 1 000 ms wait; the bound leaves room for timers and clocks that are a little off
+      expect(beforeExtension.retryAfter).toBeLessThanOrEqual(9_500)
+      expect(afterExtension.retryAfter).toBeGreaterThan(9_500)
+      expect(afterExtension.retryAfter).toBeGreaterThan(beforeExtension.retryAfter!)
+      expect(afterExtension.retryAfter).toBeLessThanOrEqual(10_000)
+    })
+  })
+
+  it.each(backends)('agent.resume() on a session another instance is resuming gets retryAfter too ($name)', async (backend) => {
+    const pair = await backend.open()
+    let letGo!: () => void
+    const gate = new Promise<void>((r) => { letGo = r })
+    let entered!: () => void
+    const inAfter = new Promise<void>((r) => { entered = r })
+    const asking = (store: SessionStore, id: string): Agent => {
+      const harness = createHarness()(schema).store({ session: store }).loop((l) => {
+        l.start().step('ask', { run: async (_s, ctx) => ({ log: [String(await ctx.interrupt('?', 'q1'))] }), route: () => 'next' }).on('next').to('after')
+        l.step('after', { run: async () => { entered(); await gate; return { log: ['after'] } }, route: () => 'done' }).on('done').end()
+      })
+      return createAgent(AGENT_ID, harness, {}, { instanceId: id })
+    }
+    const a = asking(pair.a, 'instance-a')
+    const b = asking(pair.b, 'instance-b')
+    let resuming: PromiseLike<unknown> | undefined
+    try {
+      // arrange
+      const paused = await a.run({}, { sessionId: pair.sid })
+      resuming = a.resume('yes', pair.sid, 'q1', { claimOptions: { ttlMs: 20_000 } })
+      await inAfter
+
+      // act
+      const refused = await b.resume('no', pair.sid, 'q1')
+
+      // assert
+      expect(paused.signal).toBe('$interrupt')
+      const error = busyError(refused)
+      expect(error.retryAfter).toBeGreaterThan(0)
+      expect(error.retryAfter).toBeLessThanOrEqual(20_000)
+    } finally {
+      letGo()
+      await resuming
+      await pair.close()
+    }
+  })
+
+  it.each(backends)('retryAfter is undefined with a store that cannot tell when the claim ends ($name)', async (backend) => {
+    const pair = await backend.open()
+    // a store with the claim methods only, as a custom store may be
+    const plain: SessionStore = {
+      load: (agentId, sessionId) => pair.b.load(agentId, sessionId),
+      save: (agentId, sessionId, run, options) => pair.b.save(agentId, sessionId, run, options),
+      claim: (agentId, sessionId, options) => pair.b.claim!(agentId, sessionId, options),
+      release: (lease) => pair.b.release!(lease),
+      extendClaim: (lease, options) => pair.b.extendClaim!(lease, options),
+    }
+    const a = instance(pair.a, 'instance-a')
+    const b = instance(plain, 'instance-b')
+    const inFirst = a.hold('first')
+    const running = a.agent.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 20_000 }, checkpoint: 'off' })
+    try {
+      // arrange
+      await inFirst.entered
+
+      // act
+      const refused = await b.agent.run({}, { sessionId: pair.sid, checkpoint: 'off' })
+
+      // assert
+      const error = busyError(refused)
+      expect(error.retryAfter).toBeUndefined()
+      expect(Object.hasOwn(error, 'retryAfter')).toBe(false)
+    } finally {
+      a.releaseAll()
+      await running
+      await pair.close()
+    }
   })
 })
