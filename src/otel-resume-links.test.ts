@@ -10,7 +10,7 @@ import { createHarness, createAgent, field, type Observer, type SessionStore } f
 import { InMemorySessionStore, LocalFileSessionStore } from '@noetaris/harness-store'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
 import { createOtelObserver } from '@noetaris/harness-otel'
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
+import { openPostgres, closeBackends } from './backends.js'
 import { Pool } from 'pg'
 import { spanFinder, expectLinkedTo, subAgent, callerAgent } from './otel-support.js'
 
@@ -25,20 +25,10 @@ const { spansNamed, parentOf, rootSpans } = spanFinder(exporter)
 const newObserver = (): Observer => createOtelObserver(provider.getTracer('@noetaris/e2e'))
 
 // -----------------------------------------------------------------------
-// Postgres — a throwaway Testcontainers database, or PG_URL; without either the Postgres test skips.
+// Postgres — the run's servers (see global-setup.ts); this file gets a Postgres database of its own.
 // -----------------------------------------------------------------------
 
-let container: StartedPostgreSqlContainer | undefined
-async function startPostgres(): Promise<string | undefined> {
-  if (process.env.PG_URL !== undefined) return process.env.PG_URL
-  try {
-    container = await new PostgreSqlContainer('postgres:16-alpine').start()
-    return container.getConnectionUri()
-  } catch {
-    return undefined
-  }
-}
-const pgUrl = await startPostgres()
+const pgUrl = await openPostgres()
 
 // -----------------------------------------------------------------------
 // Stores and agents
@@ -111,7 +101,7 @@ describe('Span links between resumed and branched runs', () => {
   afterAll(async () => {
     await provider.shutdown()
     await rm(tmpDir, { recursive: true, force: true })
-    await container?.stop()
+    await closeBackends()
   })
 
   beforeEach(() => {

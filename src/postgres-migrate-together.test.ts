@@ -2,22 +2,11 @@ import { describe, it, expect, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { createHarness, createAgent, field } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
+import { openPostgres, closeBackends } from './backends.js'
 import { Pool } from 'pg'
 
-// A throwaway Testcontainers database, or PG_URL; without either the cases skip.
-let container: StartedPostgreSqlContainer | undefined
-async function startPostgres(): Promise<string | undefined> {
-  if (process.env.PG_URL !== undefined) return process.env.PG_URL
-  try {
-    container = await new PostgreSqlContainer('postgres:16-alpine').start()
-    return container.getConnectionUri()
-  } catch {
-    return undefined
-  }
-}
-
-const pgUrl = await startPostgres()
+// The run's Postgres server (see global-setup.ts); this file gets a database of its own.
+const pgUrl = await openPostgres()
 const skip = pgUrl === undefined
 
 const AGENT_ID = 'migrate-together-e2e'
@@ -34,7 +23,7 @@ afterAll(async () => {
     for (const name of schemas) await admin.query(`DROP SCHEMA IF EXISTS ${name} CASCADE`)
     await admin.end()
   }
-  await container?.stop()
+  await closeBackends()
 })
 
 /** An empty schema: what a database looks like before the first instance has ever started. */

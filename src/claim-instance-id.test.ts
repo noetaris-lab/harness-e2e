@@ -11,39 +11,16 @@ import {
 } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
 import { RedisSessionStore } from '@noetaris/harness-store-redis'
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
-import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis'
+import { openPostgres, openRedis, closeBackends } from './backends.js'
 import { Pool } from 'pg'
 import { Redis } from 'ioredis'
 
 // -----------------------------------------------------------------------
-// Backends — throwaway Testcontainers, or PG_URL / REDIS_URL; without either a backend's cases skip.
+// Backends — the run's servers (see global-setup.ts); this file gets a Postgres database of its own.
 // A backend says how to read the claim record of a session straight from its database.
 // -----------------------------------------------------------------------
 
-let pgContainer: StartedPostgreSqlContainer | undefined
-async function startPostgres(): Promise<string | undefined> {
-  if (process.env.PG_URL !== undefined) return process.env.PG_URL
-  try {
-    pgContainer = await new PostgreSqlContainer('postgres:16-alpine').start()
-    return pgContainer.getConnectionUri()
-  } catch {
-    return undefined
-  }
-}
-
-let redisContainer: StartedRedisContainer | undefined
-async function startRedis(): Promise<string | undefined> {
-  if (process.env.REDIS_URL !== undefined) return process.env.REDIS_URL
-  try {
-    redisContainer = await new RedisContainer('redis:7-alpine').start()
-    return redisContainer.getConnectionUrl()
-  } catch {
-    return undefined
-  }
-}
-
-const [pgUrl, redisUrl] = await Promise.all([startPostgres(), startRedis()])
+const [pgUrl, redisUrl] = [await openPostgres(), openRedis()]
 
 const AGENT_ID = 'claim-holder-e2e'
 
@@ -134,8 +111,7 @@ const redis: Backend = {
 const backends = [postgres, redis].filter((b) => !b.skip)
 
 afterAll(async () => {
-  await pgContainer?.stop()
-  await redisContainer?.stop()
+  await closeBackends()
 })
 
 // -----------------------------------------------------------------------

@@ -12,24 +12,14 @@ import {
 } from '@noetaris/harness'
 import { InMemorySessionStore, LocalFileSessionStore } from '@noetaris/harness-store'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
+import { openPostgres, closeBackends } from './backends.js'
 import { Pool } from 'pg'
 
 // -----------------------------------------------------------------------
-// Postgres — a throwaway Testcontainers database, or PG_URL; without either the Postgres cases skip.
+// Postgres — the run's servers (see global-setup.ts); this file gets a Postgres database of its own.
 // -----------------------------------------------------------------------
 
-let container: StartedPostgreSqlContainer | undefined
-async function startPostgres(): Promise<string | undefined> {
-  if (process.env.PG_URL !== undefined) return process.env.PG_URL
-  try {
-    container = await new PostgreSqlContainer('postgres:16-alpine').start()
-    return container.getConnectionUri()
-  } catch {
-    return undefined
-  }
-}
-const pgUrl = await startPostgres()
+const pgUrl = await openPostgres()
 
 // -----------------------------------------------------------------------
 // Backends: two store objects on one backend stand for two processes.
@@ -139,7 +129,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await rm(tmpDir, { recursive: true, force: true })
-  await container?.stop()
+  await closeBackends()
 })
 
 describe('Store-side pending interrupt check across instances', () => {

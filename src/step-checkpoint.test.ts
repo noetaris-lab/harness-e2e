@@ -12,38 +12,15 @@ import {
 } from '@noetaris/harness'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
 import { RedisSessionStore } from '@noetaris/harness-store-redis'
-import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
-import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis'
+import { openPostgres, openRedis, closeBackends } from './backends.js'
 import { Pool } from 'pg'
 import { Redis } from 'ioredis'
 
 // -----------------------------------------------------------------------
-// Backends — throwaway Testcontainers, or PG_URL / REDIS_URL; without either a backend's cases skip.
+// Backends — the run's servers (see global-setup.ts); this file gets a Postgres database of its own.
 // -----------------------------------------------------------------------
 
-let pgContainer: StartedPostgreSqlContainer | undefined
-async function startPostgres(): Promise<string | undefined> {
-  if (process.env.PG_URL !== undefined) return process.env.PG_URL
-  try {
-    pgContainer = await new PostgreSqlContainer('postgres:16-alpine').start()
-    return pgContainer.getConnectionUri()
-  } catch {
-    return undefined
-  }
-}
-
-let redisContainer: StartedRedisContainer | undefined
-async function startRedis(): Promise<string | undefined> {
-  if (process.env.REDIS_URL !== undefined) return process.env.REDIS_URL
-  try {
-    redisContainer = await new RedisContainer('redis:7-alpine').start()
-    return redisContainer.getConnectionUrl()
-  } catch {
-    return undefined
-  }
-}
-
-const [pgUrl, redisUrl] = await Promise.all([startPostgres(), startRedis()])
+const [pgUrl, redisUrl] = [await openPostgres(), openRedis()]
 
 const AGENT_ID = 'checkpoint-e2e'
 
@@ -107,8 +84,7 @@ const redis: Backend = {
 const backends = [postgres, redis].filter((b) => !b.skip)
 
 afterAll(async () => {
-  await pgContainer?.stop()
-  await redisContainer?.stop()
+  await closeBackends()
 })
 
 // -----------------------------------------------------------------------
@@ -308,7 +284,7 @@ describe('Checkpoints keep the claim', () => {
       probe = async () => { probes.push(await w.b.run({}, { sessionId: pair.sid })) }
 
       // act
-      const outcome = await w.a.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 400 } })
+      const outcome = await w.a.run({}, { sessionId: pair.sid, claimOptions: { ttlMs: 1_000 } })
 
       // assert
       expect(probes).toHaveLength(3)
@@ -317,8 +293,8 @@ describe('Checkpoints keep the claim', () => {
       expect(outcome.state['log']).toEqual(['a', 'b', 'c', 'd'])
       expect((await pair.b.load(AGENT_ID, pair.sid))?.phase).toBe('completed')
     }, async (instance, step) => {
-      // each step takes 150 ms; from the second on, the other instance tries to take the session
-      await sleep(150)
+      // each step takes 400 ms, well inside the 1 s claim; from the second on, the other instance tries to take the session
+      await sleep(400)
       if (instance === 'a' && step !== 'a') await probe!()
     })
   })
