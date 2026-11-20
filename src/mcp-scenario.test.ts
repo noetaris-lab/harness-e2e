@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createHarness, createAgent, field, required } from '@noetaris/harness'
 import { InMemorySessionStore } from '@noetaris/harness-store'
-import { MCPClient, MCPManager, MCPToolNotFoundError } from '@noetaris/harness-mcp'
+import { MCPClient, MCPManager, MCPNotConnectedError, MCPToolNotFoundError } from '@noetaris/harness-mcp'
 import { MockClaude } from './mock-claude.js'
 
 // -----------------------------------------------------------------------
@@ -187,16 +187,18 @@ describe('MCPScenario', () => {
     // Group 4: Connection Teardown (placed last to avoid affecting prior groups)
     // -----------------------------------------------------------------------
 
-    it('throws matching /not connected|closed|disconnected/i when manager.tools() is called after sdkClient.disconnect()', async () => {
+    it('skips the client in manager.tools() and rejects a call to its tool with MCPNotConnectedError after sdkClient.disconnect()', async () => {
       // arrange — sdkClient from outer beforeAll; this it() is last in the integration describe
 
       // act
       await sdkClient.disconnect()
       disconnected = true
-      const attempt = () => manager.tools()
+      const listed = manager.tools()
+      const attempt = manager.callTool({ name: 'echo', arguments: { message: 'hello' } })
 
       // assert
-      expect(attempt).toThrow(/not connected|closed|disconnected/i)
+      expect(listed).toEqual([])
+      await expect(attempt).rejects.toBeInstanceOf(MCPNotConnectedError)
     })
 
   })

@@ -222,7 +222,7 @@ describe('Failover from a checkpoint across instances', () => {
 
 describe('Fencing a stale owner', () => {
 
-  it.each(backends)("a stale owner's terminal save is fenced: it settles LeaseExpiredError and the new owner's row is kept ($name)", async (backend) => {
+  it.each(backends)("a stale owner whose lease expired in its last step does not save: it settles LeaseExpiredError and the new owner's row is kept ($name)", async (backend) => {
     await withWorld(backend, ['a', 'b', 'c'], async (pair, w, pending) => {
       // arrange
       const { held, stale, continued } = await crashInCAndFailover(pair, w, pending)
@@ -236,7 +236,8 @@ describe('Fencing a stale owner', () => {
       // assert
       expect(outcome.signal).toBe('$error')
       expect(outcome.state['$error']).toMatchObject({ name: 'LeaseExpiredError' })
-      expect(leaseLostCause(outcome)).toBe('LeaseLostError')
+      // the lease expired on the local clock, so core stops before the terminal save; the store is not asked
+      expect(leaseLostCause(outcome)).toBeUndefined()
       const last = await pair.b.load(AGENT_ID, pair.sid)
       expect(last?.phase).toBe('completed')
       expect(last?.version).toBe(kept?.version)
