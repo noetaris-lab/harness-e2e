@@ -43,6 +43,17 @@ function historyAfter(first: LLMResponse, calls: ToolCall[] = first.toolCalls): 
   ]
 }
 
+// The model sometimes answers without calling the tool. The first call only sets up the history,
+// so it is retried a few times until a tool call comes back.
+async function firstToolCall(llm: OpenAI): Promise<LLMResponse> {
+  let res: LLMResponse | undefined
+  for (let attempt = 0; attempt < 3; attempt++) {
+    res = await llm.invoke(PUZZLE, { tools: [weather] })
+    if (res.stopReason === 'tool_use') return res
+  }
+  return res!
+}
+
 const strip = (calls: ToolCall[]): ToolCall[] => calls.map(({ id, name, input }) => ({ id, name, input }))
 
 const reasoningModel = process.env['LIVE_OPENAI_TOOL_REASONING_MODEL']
@@ -52,7 +63,7 @@ describe.skipIf(reasoningSkip !== null)(reasoningSkip === null ? 'OpenAI tool lo
 
   it('returns a tool call with reasoningEffort, keeps the reasoning items, and reads them back after a JSON round trip on a new instance', async () => {
     // arrange
-    const first = await new OpenAI(reasoningModel!, { reasoningEffort: 'high' }).invoke(PUZZLE, { tools: [weather] })
+    const first = await firstToolCall(new OpenAI(reasoningModel!, { reasoningEffort: 'high' }))
     expect(first.stopReason, JSON.stringify(first)).toBe('tool_use')
     expect(first.toolCalls.length).toBeGreaterThan(0)
     expect(first.usage.reasoningTokens).toBeGreaterThan(0)
@@ -85,7 +96,7 @@ describe.skipIf(reasoningSkip !== null)(reasoningSkip === null ? 'OpenAI tool lo
 
   it('accepts a history that holds other providers\' state', async () => {
     // arrange
-    const first = await new OpenAI(reasoningModel!, { reasoningEffort: 'low' }).invoke(PUZZLE, { tools: [weather] })
+    const first = await firstToolCall(new OpenAI(reasoningModel!, { reasoningEffort: 'low' }))
     expect(first.stopReason).toBe('tool_use')
     const foreign = first.toolCalls.map((c) => ({ ...c, providerState: { ...c.providerState, gemini: { thoughtSignature: 'c2ln' }, anthropic: { blocks: [] } } }))
 
@@ -132,7 +143,7 @@ describe.skipIf(crossSkip !== null)(crossSkip === null ? 'OpenAI reasoning items
 
   it('sends a reasoning model\'s tool calls, items included, to a model without reasoning', async () => {
     // arrange
-    const first = await new OpenAI(reasoningModel!, { reasoningEffort: 'high' }).invoke(PUZZLE, { tools: [weather] })
+    const first = await firstToolCall(new OpenAI(reasoningModel!, { reasoningEffort: 'high' }))
     expect(first.stopReason).toBe('tool_use')
     expect(first.toolCalls[0]!.providerState?.openai).toBeDefined()
 
