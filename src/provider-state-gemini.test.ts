@@ -7,9 +7,11 @@ import { createHarness, createAgent, field, runtime, type Agent, type SessionSto
 import type { LLM, Message, Tool } from '@noetaris/harness-types'
 import { LocalFileSessionStore } from '@noetaris/harness-store'
 import { PostgresSessionStore } from '@noetaris/harness-store-postgres'
+import { RedisSessionStore } from '@noetaris/harness-store-redis'
 import { Gemini } from '@noetaris/harness-google'
-import { openPostgres, closeBackends } from './backends.js'
+import { openPostgres, openRedis, closeBackends } from './backends.js'
 import { Pool } from 'pg'
+import { Redis } from 'ioredis'
 
 // -----------------------------------------------------------------------
 // A Gemini tool loop that pauses after the tool call and resumes on a new agent, a new store
@@ -17,7 +19,7 @@ import { Pool } from 'pg'
 // The thought signature must reach the resumed request through the session store.
 // -----------------------------------------------------------------------
 
-const pgUrl = await openPostgres()
+const [pgUrl, redisUrl] = [await openPostgres(), openRedis()]
 
 interface Pair {
   readonly sid: string
@@ -54,7 +56,25 @@ const postgres: Backend = {
   },
 }
 
-const backends = [localFile, postgres].filter((b) => !b.skip)
+// as: the linked store resolves its own ioredis copy, whose class types do not match this one's
+type RedisClient = ConstructorParameters<typeof RedisSessionStore>[0]['client']
+
+const redis: Backend = {
+  name: 'redis',
+  skip: redisUrl === undefined,
+  async open() {
+    const clientA = new Redis(redisUrl!)
+    const clientB = new Redis(redisUrl!)
+    return {
+      sid: randomUUID(),
+      a: new RedisSessionStore({ client: clientA as unknown as RedisClient }),
+      b: new RedisSessionStore({ client: clientB as unknown as RedisClient }),
+      close: async () => { clientA.disconnect(); clientB.disconnect() },
+    }
+  },
+}
+
+const backends = [localFile, postgres, redis].filter((b) => !b.skip)
 
 // -----------------------------------------------------------------------
 // Fake Gemini API: the first generateContent answers with a signed tool call, the next with text.
