@@ -182,6 +182,21 @@ describe('Call controls (live)', () => {
     })
   })
 
+  const geminiModel = process.env['LIVE_GEMINI_MODEL']
+  const geminiSkip = needs('GEMINI_API_KEY', 'LIVE_GEMINI_MODEL')
+  describe.skipIf(geminiSkip !== null)(geminiSkip === null ? 'Gemini sampling options' : `Gemini sampling options (skipped: ${geminiSkip})`, () => {
+    it('stops at maxTokens', async () => {
+      // arrange
+      const llm = new Gemini(geminiModel!, { maxTokens: 5 })
+
+      // act
+      const res = await llm.invoke([{ role: 'user', content: 'Count from 1 to 50, comma separated.' }])
+
+      // assert
+      expect(res.stopReason, `usage: ${JSON.stringify(res.usage)}`).toBe('max_tokens')
+    })
+  })
+
   const anthropicModel = process.env['LIVE_ANTHROPIC_MODEL']
   const anthropicSkip = needs('ANTHROPIC_API_KEY', 'LIVE_ANTHROPIC_MODEL')
   describe.skipIf(anthropicSkip !== null)(anthropicSkip === null ? 'Anthropic prompt cache' : `Anthropic prompt cache (skipped: ${anthropicSkip})`, () => {
