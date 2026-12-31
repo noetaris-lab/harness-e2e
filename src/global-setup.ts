@@ -84,12 +84,19 @@ async function checkPostgres(url: string): Promise<void> {
 }
 
 async function checkRedis(url: string): Promise<void> {
-  const client = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1 })
-  client.on('error', () => { /* the rejected ping below reports it */ })
-  try {
-    await client.connect()
-    await client.ping()
-  } finally {
-    client.disconnect()
+  // A new container can log that it is ready before its mapped port accepts connections.
+  for (let attempt = 1; ; attempt++) {
+    const client = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 1 })
+    client.on('error', () => { /* the rejected ping below reports it */ })
+    try {
+      await client.connect()
+      await client.ping()
+      return
+    } catch (error) {
+      if (attempt === 25) throw error
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    } finally {
+      client.disconnect()
+    }
   }
 }
